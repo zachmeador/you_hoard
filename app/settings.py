@@ -13,6 +13,8 @@ DEFAULTS: dict[str, Any] = {
     "live_chat": False,
     "sponsorblock": False,
     "max_concurrent_downloads": 1,
+    # Minutes between downloads, on average; see DOWNLOAD_REST_SPREAD in app/pace.py.
+    "download_interval_minutes": 60,
     "check_interval_hours": 6,
     # Days removed files stay in the trash; 0 deletes them right away.
     "trash_days": 30,

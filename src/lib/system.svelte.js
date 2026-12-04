@@ -1,6 +1,7 @@
 /** @import { SystemInfo } from './types' */
 import { api } from './api.js'
-import { PAUSE_TITLES } from './jobs.js'
+import { whenShort } from './format.js'
+import { HOLD_TITLES } from './jobs.js'
 
 const LOW_DISK = 0.1
 
@@ -18,8 +19,11 @@ class SystemState {
     if (!info.ffmpeg) list.push('ffmpeg is missing')
     if (!info.js_runtime) list.push('No JavaScript runtime for yt-dlp')
     if (info.cookies === 'unreadable') list.push("The cookies file can't be read")
-    const cause = info.youtube_pause_cause
-    if (cause && cause !== 'asked') list.push(`${PAUSE_TITLES[cause]}; downloads and checks are waiting`)
+    const cause = info.youtube_hold_cause
+    if (cause && cause !== 'asked') list.push(`${HOLD_TITLES[cause]}; downloads and checks are waiting`)
+    if (info.extras_held_until) {
+      list.push(`YouTube is refusing subtitles; they wait until ${whenShort(info.extras_held_until)}`)
+    }
     return list
   })
 

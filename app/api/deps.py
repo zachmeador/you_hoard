@@ -61,6 +61,7 @@ def active_job(row: dict[str, Any]) -> dict[str, Any] | None:
     return {
         "state": row["job_state"],
         "reason": row["job_reason"],
+        "pause_reason": row["job_pause_reason"],
         "waiting_on": row["job_waiting_on"],
         "waits_until": row["job_waits_until"],
         "attempts": row["job_attempts"],

@@ -322,7 +322,8 @@
             <span class="ttl2">
               {#if job.waiting_on === 'premiere'}Premieres {whenShort(job.waits_until, clock.now)}
               {:else if job.waiting_on === 'retry'}Next attempt {whenShort(job.waits_until, clock.now)} ({rel(job.waits_until, clock.now)})
-              {:else}Waiting until {whenShort(job.waits_until, clock.now)} ({rel(job.waits_until, clock.now)}){/if}
+              {:else if job.waits_until}Waiting until {whenShort(job.waits_until, clock.now)} ({rel(job.waits_until, clock.now)})
+              {:else}Waiting for the downloads{/if}
             </span>
             {#if phase.why}{phase.why}{/if}
             {#if hint}<div class="note">{hint}</div>{/if}
@@ -467,6 +468,7 @@
             <p class="note">
               {#if extras.state === 'running'}Missing tracks: fetching now
               {:else if extras.state === 'paused'}Missing tracks: paused
+              {:else if extras.state === 'waiting' && extras.waiting_on === 'extras'}Missing tracks: after the subtitle hold, {whenShort(extras.waits_until, clock.now)} ({rel(extras.waits_until, clock.now)})
               {:else if extras.state === 'waiting' && extras.waits_until}Missing tracks: after {whenShort(extras.waits_until, clock.now)} ({rel(extras.waits_until, clock.now)})
               {:else}Missing tracks: after the downloads{/if}
               · <a class="lnk" href={href('/activity', { job: extras.id })}>History</a>

@@ -169,7 +169,8 @@ def test_inventory_entries_carry_their_pending_download(archive):
     assert entries[running]["job"]["state"] == "running"
     held = {
         "state": "paused",
-        "reason": "asked",
+        "reason": None,
+        "pause_reason": "asked",
         "waiting_on": None,
         "waits_until": None,
         "attempts": 0,
@@ -394,11 +395,12 @@ def test_switching_a_subscription_back_on_resumes_exactly_what_switching_it_off_
 def test_switching_a_subscription_off_says_why_it_paused_what_it_paused(archive, off, on):
     path, by_hand, by_policy, asked = queued_by_policy_and_by_hand(archive)
     assert archive.client.patch(path, json=off).status_code == 200
-    reasons = [archive.job(job_id)["reason"] for job_id in (by_hand, *by_policy, asked)]
+    reasons = [archive.job(job_id)["pause_reason"] for job_id in (by_hand, *by_policy, asked)]
     assert reasons == ["asked", "subscription_off", "subscription_off", None]
+    assert {archive.job(job_id)["reason"] for job_id in (by_hand, *by_policy, asked)} == {None}
 
     assert archive.client.patch(path, json=on).status_code == 200
-    reasons = [archive.job(job_id)["reason"] for job_id in (by_hand, *by_policy, asked)]
+    reasons = [archive.job(job_id)["pause_reason"] for job_id in (by_hand, *by_policy, asked)]
     assert reasons == ["asked", None, None, None]
 
 
@@ -457,7 +459,7 @@ def test_apply_policy_queues_nothing_for_a_disabled_subscription_whoever_asks(ar
     assert archive.call(apply) == 3
 
 
-def test_a_long_pause_leaves_each_checks_next_time_on_its_own_rhythm(archive, monkeypatch):
+def test_a_long_hold_leaves_each_checks_next_time_on_its_own_rhythm(archive, monkeypatch):
     # No jitter, in the scheduler only: the gate draws its rests from the same module.
     monkeypatch.setattr(jobs, "random", SimpleNamespace(uniform=lambda low, high: 1.0))
     seed_tab(archive, "video", ids("vid", 1))
@@ -466,7 +468,7 @@ def test_a_long_pause_leaves_each_checks_next_time_on_its_own_rhythm(archive, mo
     archive.youtube.add(playlist[0])
     archive.youtube.playlist = playlist
     second = subscribe(archive, PLAYLIST_URL, check_interval_hours=6)
-    # Two checks fell due long ago, an hour apart, as after a long pause.
+    # Two checks fell due long ago, an hour apart, as after a long hold.
     stale = {first["id"]: later(hours=-50), second["id"]: later(hours=-49)}
     for subscription_id, moment in stale.items():
         archive.sql(
@@ -505,8 +507,10 @@ def test_switching_off_and_on_a_download_waiting_out_a_retry_brings_back_the_ret
     archive.wait(lambda: archive.job(job)["state"] == "waiting")
 
     assert archive.client.patch(path, json={"enabled": False}).status_code == 200
-    assert (archive.job(job)["status"], archive.job(job)["reason"]) == (
+    paused = archive.job(job)
+    assert (paused["status"], paused["reason"], paused["pause_reason"]) == (
         "paused",
+        "retry",
         "subscription_off",
     )
     assert archive.client.patch(path, json={"enabled": True}).status_code == 200
@@ -516,6 +520,7 @@ def test_switching_off_and_on_a_download_waiting_out_a_retry_brings_back_the_ret
         "retry",
         "retry",
     )
+    assert resumed["pause_reason"] is None
 
 
 def test_asking_for_a_queued_download_by_hand_takes_it_out_of_the_policys_hands(archive):

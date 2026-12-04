@@ -378,7 +378,8 @@ async def check_subscription(
 
 ENTRY_SELECT = """
 SELECT e.*, v.id AS video_id, coalesce(s.status, 'not_selected') AS status,
-       s.job_status, s.job_state, s.job_reason, s.job_waiting_on, s.job_waits_until,
+       s.job_status, s.job_state, s.job_reason, s.job_pause_reason, s.job_waiting_on,
+       s.job_waits_until,
        s.job_error, s.job_attempts
 FROM entry_selection e
 LEFT JOIN videos v ON v.youtube_id = e.youtube_id

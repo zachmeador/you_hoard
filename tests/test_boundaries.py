@@ -59,15 +59,15 @@ def test_the_record_is_never_changed_after_it_is_written():
     assert outside(changes_rows_of("events"), "") == []
 
 
-def test_only_the_gate_writes_the_pause():
-    assert outside(writes_to("youtube_pause"), "gate.py") == []
+def test_only_the_gate_writes_the_hold():
+    assert outside(writes_to("youtube_hold"), "gate.py") == []
 
 
 def test_the_owners_do_write_what_they_own():
     sources = dict(app_sources())
     assert writes_to("jobs").search(sources["jobs.py"])
     assert inserts_into("events").search(sources["events.py"])
-    assert writes_to("youtube_pause").search(sources["gate.py"])
+    assert writes_to("youtube_hold").search(sources["gate.py"])
 
 
 @pytest.mark.parametrize(
@@ -105,4 +105,4 @@ def test_the_scan_leaves_reads_and_other_tables_alone(statement):
 def test_the_scan_catches_the_other_two_tables_too():
     assert inserts_into("events").search("INSERT INTO events (event) VALUES ('x')")
     assert changes_rows_of("events").search("DELETE FROM events")
-    assert writes_to("youtube_pause").search("UPDATE youtube_pause SET refusals = 0")
+    assert writes_to("youtube_hold").search("UPDATE youtube_hold SET refusals = 0")

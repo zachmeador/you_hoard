@@ -33,6 +33,11 @@
   const dirty = $derived(JSON.stringify(form) !== JSON.stringify(saved))
   const options = $derived(librarySettings.options)
   const intervals = $derived(options.check_intervals.map((h) => ({ value: h, label: interval(h) })))
+  const paces = $derived.by(() =>
+    [...new Set([...options.download_intervals, form?.download_interval_minutes ?? 60])]
+      .sort((a, b) => a - b)
+      .map((minutes) => ({ value: minutes, label: minuteWords(minutes) }))
+  )
   const trashChoices = $derived.by(() =>
     [...new Set([...options.trash_days, form?.trash_days ?? 0])]
       .sort((a, b) => a - b)
@@ -50,6 +55,24 @@
   })
   const top = $derived((largest.data?.items ?? []).filter((c) => c.archived_size > 0))
   const topMax = $derived(top[0]?.archived_size ?? 1)
+
+  /** @param {number} minutes */
+  function minuteWords(minutes) {
+    if (minutes % 60) return `${minutes} minutes`
+    return minutes === 60 ? '1 hour' : `${minutes / 60} hours`
+  }
+
+  /**
+   * What a download interval comes to for a big queue.
+   * @param {number} minutes
+   */
+  function paceHint(minutes) {
+    const perDay = Math.max(1, Math.floor(1440 / minutes))
+    const days = Math.ceil(1000 / perDay)
+    const time = days < 14 ? `${days} days` : `${Math.round(days / 7)} weeks`
+    const risk = minutes < 60 ? ' Much faster than one an hour can get a connection without cookies bot-checked for days.' : ''
+    return `On average. Up to ${perDay} a day, so 1,000 videos take about ${time}.${risk}`
+  }
 
   /** @param {Settings} settings @returns {Form} */
   function formOf(settings) {
@@ -209,6 +232,15 @@
                 <span class="hint">Applies immediately</span>
               </div>
             </div>
+            <FieldSelect
+              label="Time between downloads"
+              value={f.download_interval_minutes}
+              options={paces}
+              hint={paceHint(f.download_interval_minutes)}
+              onchange={(value) => {
+                f.download_interval_minutes = Number(value)
+              }}
+            />
             <FieldSelect
               label="Removed files"
               value={f.trash_days}

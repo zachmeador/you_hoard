@@ -28,7 +28,7 @@ export function errorMessage(error) {
 
 /** @param {any} data */
 function detailMessage(data) {
-  if (data?.resumes_at) return `YouTube is paused until ${whenShort(data.resumes_at)}`
+  if (data?.held_until) return `YouTube is on hold until ${whenShort(data.held_until)}`
   const detail = data?.detail
   if (typeof detail === 'string') return detail
   if (Array.isArray(detail)) {
@@ -251,7 +251,7 @@ export const api = {
     list: (query) => request('GET', '/jobs' + qs({ ...query })),
     /**
      * `run-now` ends a queued job's own wait and moves it back ahead of the jobs YouTube has refused;
-     * it answers 409 while YouTube work is paused.
+     * it answers 409 for a job waiting on a hold or on the downloads ahead of it.
      * @param {number} id
      * @param {'cancel' | 'retry' | 'pause' | 'resume' | 'run-now'} action
      * @returns {Promise<{ ok: boolean }>}
@@ -289,12 +289,17 @@ export const api = {
      * @param {number} hours
      * @returns {Promise<{ ok: boolean }>}
      */
-    pauseYoutube: (hours) => request('POST', '/jobs/pause-youtube', { hours }),
+    holdYoutube: (hours) => request('POST', '/jobs/hold-youtube', { hours }),
     /**
-     * End a pause early.
+     * End the hold on YouTube work early.
      * @returns {Promise<{ ok: boolean }>}
      */
-    resumeYoutube: () => request('POST', '/jobs/resume-youtube')
+    releaseYoutube: () => request('POST', '/jobs/release-youtube'),
+    /**
+     * End the hold on subtitles and live chat early.
+     * @returns {Promise<{ ok: boolean }>}
+     */
+    releaseExtras: () => request('POST', '/jobs/release-extras')
   },
 
   events: {

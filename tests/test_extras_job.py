@@ -1,12 +1,12 @@
 """What a download missed, subtitles and live chat, is fetched by a job of its own later."""
 
-from datetime import UTC, datetime, timedelta
+import threading
 
-from app import pace
-from app.db import parse_time
-from app.youtube import Blocked, Paused, YouTubeError
+import pytest
+
+from app.youtube import Blocked, DownloadRequest, ExtrasHeld, Held, YouTubeError
 from tests.fake_youtube import chat_line
-from tests.test_bot_checks import BOT, RATE_LIMIT, pause, resume
+from tests.test_bot_checks import BOT, RATE_LIMIT, download_rest, hold, release_extras
 from tests.test_details import archived, sidecar_of
 from tests.test_jobs import hold_queue
 from tests.test_library import VIDEO, add
@@ -41,26 +41,28 @@ def langs(video) -> list[str]:
 
 
 def lose_subtitles(archive, **fields) -> dict:
-    """A download whose subtitles YouTube refused, with the pause it started lifted, so that the
-    extras job it queued is the only thing left to run once the refusal has been cleared."""
+    """A download whose subtitles YouTube refused. The hold on subtitles it started keeps the extras
+    job it queued waiting."""
     archive.youtube.add(VIDEO, subtitles=SUBTITLES, refused_extras=RATE_LIMIT, **fields)
     video = add(archive, subtitle_languages=["en", "de"])
     archive.wait_job(video["job_id"])
     return video
 
 
-def test_a_refused_subtitle_keeps_the_video_and_queues_a_job_that_waits_on_the_pause(archive):
+def test_a_refused_subtitle_keeps_the_video_and_queues_a_job_that_waits_on_the_subtitle_hold(
+    archive,
+):
     lose_subtitles(archive)
     gate = archive.gate
-    assert gate.paused and gate.cause == "extras" and gate.refusals == 0
+    assert gate.extras_held and not gate.held and gate.refusals == 0
 
     video = detail(archive)
     assert video["status"] == "archived" and video["subtitles"] == []
     job = video["extras_job"]
     assert (job["state"], job["waiting_on"], job["waits_until"]) == (
         "waiting",
-        "youtube",
-        gate.resumes_at,
+        "extras",
+        gate.extras_hold_ends,
     )
     result = archive.job(1)["result"]
     assert result["extras_job"] == job["id"] and "refused" in result
@@ -74,7 +76,7 @@ def test_the_job_fetches_what_was_lost_and_places_it_with_the_media(archive):
     lose_subtitles(archive)
     archive.youtube.videos[VIDEO].refused_extras = None
     job_id = detail(archive)["extras_job"]["id"]
-    resume(archive)
+    release_extras(archive)
     done = archive.wait_job(job_id)
     assert done["result"] == {"saved": ["en", "de"], "chat": False, "missing": []}
     assert "Saved en, de" in archive.events(job_id=job_id)[0]["detail"]
@@ -117,7 +119,7 @@ def test_the_job_asks_only_for_what_is_not_already_there(archive):
     assert archive.youtube.calls[-1][2:] == ({"en", "de"}, True)
 
 
-def test_a_refusal_during_the_job_pauses_everything_and_the_job_waits_a_day(archive):
+def test_a_refusal_during_the_job_holds_subtitles_and_the_job_waits_for_it_to_end(archive):
     archive.youtube.add(VIDEO, subtitles=SUBTITLES)
     archived(archive, subtitle_languages=["en"])
     archive.youtube.videos[VIDEO].refused_extras = RATE_LIMIT
@@ -125,31 +127,30 @@ def test_a_refusal_during_the_job_pauses_everything_and_the_job_waits_a_day(arch
     job = archive.wait(lambda: (j := archive.job(job_id))["reason"] == "refused" and j)
 
     gate = archive.gate
-    assert gate.paused and gate.cause == "extras" and gate.reason == RATE_LIMIT
-    assert gate.refusals == 0
-    # YouTube's limit on subtitles outlasts the pause, so the job asks again a day later.
-    assert (job["status"], job["state"], job["waiting_on"]) == ("queued", "waiting", "refused")
-    tomorrow = datetime.now(UTC) + timedelta(seconds=pace.EXTRAS_RETRY)
-    assert abs(parse_time(job["waits_until"]) - tomorrow) < timedelta(minutes=1)
+    assert gate.extras_held and gate.extras_reason == RATE_LIMIT and gate.extras_refusals == 1
+    assert not gate.held and gate.refusals == 0  # the rest of YouTube carries on
+    assert (job["status"], job["state"], job["waiting_on"]) == ("queued", "waiting", "extras")
+    assert job["waits_until"] == gate.extras_hold_ends
+    assert archive.sql("SELECT run_after FROM jobs WHERE id = ?", (job_id,))[0]["run_after"] is None
     assert (job["refusals"], job["attempts"]) == (1, 0)
     assert langs(detail(archive)) == ["en"]
     assert not list((archive.media / ".youhoard" / "incomplete").glob("*/*"))
 
     archive.youtube.videos[VIDEO].refused_extras = None
-    resume(archive)
-    assert archive.job(job_id)["waiting_on"] == "refused"
-    assert archive.client.post(f"/api/jobs/{job_id}/run-now").status_code == 200
+    release_extras(archive)
     assert archive.wait_job(job_id)["result"]["saved"] == ["de"]
+    assert gate.extras_refusals == 0  # it saved a subtitle without a refusal
 
 
-def test_a_bot_check_while_the_job_reads_the_video_pauses_everything(archive):
+def test_a_bot_check_while_the_job_reads_the_video_holds_everything(archive):
     archive.youtube.add(VIDEO, subtitles=SUBTITLES)
     archived(archive, subtitle_languages=["en"])
     archive.youtube.extras_failures[VIDEO] = Blocked(BOT)
     job_id = queue_extras(archive, subtitle_languages=["en", "de"])
     job = archive.wait(lambda: (j := archive.job(job_id))["reason"] == "refused" and j)
-    assert archive.gate.paused and archive.gate.cause == "refused" and archive.gate.refusals == 1
-    assert job["waiting_on"] == "refused"
+    assert archive.gate.held and archive.gate.cause == "refused" and archive.gate.refusals == 1
+    assert not archive.gate.extras_held
+    assert job["waiting_on"] == "youtube"
 
 
 def test_a_failure_nothing_explains_is_retried_later(archive):
@@ -159,7 +160,7 @@ def test_a_failure_nothing_explains_is_retried_later(archive):
     job_id = queue_extras(archive, subtitle_languages=["en", "de"])
     job = archive.wait(lambda: (j := archive.job(job_id))["reason"] == "retry" and j)
     assert (job["status"], job["attempts"], job["max_attempts"]) == ("queued", 1, 4)
-    assert not archive.gate.paused
+    assert not archive.gate.held
 
 
 def test_a_track_that_stays_missing_keeps_what_did_arrive_and_retries(archive):
@@ -185,16 +186,41 @@ def test_translations_that_stay_missing_do_not_keep_the_job_going(archive):
     assert "Nothing left to fetch; fr unavailable" in archive.events(job_id=job_id)[0]["detail"]
 
 
-def test_a_pause_that_begins_during_the_job_returns_it_to_the_queue(archive):
+def test_a_hold_that_begins_during_the_job_returns_it_to_the_queue(archive):
     archive.youtube.add(VIDEO, subtitles=SUBTITLES)
     archived(archive, subtitle_languages=["en"])
-    archive.youtube.extras_failures[VIDEO] = Paused("2999-01-01T00:00:00Z")
+    archive.youtube.extras_failures[VIDEO] = Held("2999-01-01T00:00:00Z")
     job_id = queue_extras(archive, subtitle_languages=["en", "de"])
     archive.wait(lambda: any(e["event"] == "job.returned" for e in archive.events(job_id=job_id)))
     # It never tried, so nothing is spent: no retry, no failure, whatever it does next.
     names = {e["event"] for e in archive.events(job_id=job_id)}
     assert not names & {"job.retrying", "job.failed", "job.refused"}
     assert archive.job(job_id)["attempts"] <= 1
+
+
+def test_a_subtitle_hold_that_begins_during_the_job_returns_it_without_asking(archive):
+    archive.youtube.add(VIDEO, subtitles=SUBTITLES)
+    archived(archive, subtitle_languages=["en"])
+    archive.youtube.extras_failures[VIDEO] = ExtrasHeld("2999-01-01T00:00:00Z")
+    job_id = queue_extras(archive, subtitle_languages=["en", "de"])
+    archive.wait(lambda: any(e["event"] == "job.returned" for e in archive.events(job_id=job_id)))
+    names = {e["event"] for e in archive.events(job_id=job_id)}
+    assert not names & {"job.retrying", "job.failed", "job.refused"}
+    assert archive.job(job_id)["attempts"] <= 1
+
+
+def test_the_gate_turns_an_extras_fetch_away_while_subtitles_are_on_hold(archive):
+    archive.youtube.add(VIDEO, subtitles=SUBTITLES)
+    archived(archive, subtitle_languages=["en"])
+    archive.call(archive.gate._extras_refused, RATE_LIMIT)
+    calls = list(archive.youtube.calls)
+    request = DownloadRequest(VIDEO, archive.media, None, ["en", "de"], False)
+    with pytest.raises(ExtrasHeld, match="Subtitles are on hold until"):
+        archive.call(archive.gate.fetch_extras, request, set(), False, threading.Event())
+    assert archive.youtube.calls == calls
+    assert not archive.gate.held
+    archive.call(archive.gate.fetch_video, VIDEO)  # everything else is open
+    assert archive.youtube.calls[-1] == ("fetch", VIDEO)
 
 
 def test_a_video_that_is_no_longer_archived_has_nothing_to_fetch(archive):
@@ -219,7 +245,7 @@ def test_a_download_missing_a_track_for_another_reason_queues_a_job_too(archive)
     detail_text = archive.events(job_id=video["job_id"])[0]["detail"]
     assert detail_text.endswith("subtitles or chat to be fetched later")
     assert archive.job(result["extras_job"])["kind"] == "extras"
-    assert not archive.gate.paused
+    assert not archive.gate.held
 
 
 def test_a_download_with_everything_saved_queues_nothing(archive):
@@ -230,12 +256,13 @@ def test_a_download_with_everything_saved_queues_nothing(archive):
     assert [job for job in archive.jobs() if job["kind"] == "extras"] == []
 
 
-def test_the_extras_job_waits_out_a_pause_like_a_download(archive):
+def test_the_extras_job_waits_out_a_hold_like_a_download(archive):
     archive.youtube.add(VIDEO, subtitles=SUBTITLES)
     archived(archive, subtitle_languages=["en"])
-    pause(archive)
+    hold(archive)
     job = archive.job(queue_extras(archive, subtitle_languages=["en", "de"]))
     assert (job["state"], job["waiting_on"]) == ("waiting", "youtube")
+    assert job["waits_until"] == archive.gate.hold_ends
 
 
 def test_the_job_starts_only_once_no_download_is_running_or_ready(archive):
@@ -245,9 +272,14 @@ def test_the_job_starts_only_once_no_download_is_running_or_ready(archive):
     job_id = queue_extras(archive, EARLIER, subtitle_languages=["en", "de"])
     claim = archive.app.state.runner._claim
     assert archive.call(claim, ("check", "scan", "extras")) is None
-    assert archive.job(job_id)["status"] == "queued"
-    queued = archive.jobs(status="queued")
-    assert [job["kind"] for job in queued] == ["download", "extras"]  # it goes after them
+    waiting = archive.job(job_id)
+    assert (waiting["status"], waiting["state"]) == ("queued", "waiting")
+    assert (waiting["waiting_on"], waiting["waits_until"]) == ("downloads", None)
+    assert [job["kind"] for job in archive.jobs(status="queued")] == ["download"]
+    assert [job["id"] for job in archive.jobs(status="waiting")] == [job_id]
+    on_video = detail(archive, EARLIER)["extras_job"]
+    assert (on_video["state"], on_video["waiting_on"]) == ("waiting", "downloads")
+    assert on_video["waits_until"] is None
 
     archive.youtube.hold.clear()
     assert archive.wait_job(job_id)["result"]["saved"] == ["de"]
@@ -262,7 +294,7 @@ def test_the_job_starts_only_once_no_download_is_running_or_ready(archive):
 
 
 def test_the_job_keeps_the_rest_between_downloads(archive, monkeypatch):
-    monkeypatch.setattr(pace, "REST", {**pace.REST, "download": (60.0, 60.0)})
+    download_rest(archive, monkeypatch, 60.0)
     archive.youtube.add(VIDEO, subtitles=SUBTITLES)
     archived(archive, subtitle_languages=["en"])
     assert 55 < archive.gate.rest_left("extras") <= 61

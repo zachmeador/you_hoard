@@ -62,8 +62,9 @@ async def run_download(
     progress.update({"status": "processing"})
     facts = archive_facts(info)
     own = info.setdefault("_youhoard", {})
-    # The gate has dealt with the refusal; neither belongs in the sidecar, which keeps what the
-    # file holds. An extras job fetches what is missing.
+    # The gate has dealt with the refusal and the chat; none of them belongs in the sidecar, which
+    # keeps what the file holds. An extras job fetches what is missing.
+    own.pop("chat_saved", None)
     refused = own.pop("refused", None)
     extras_missing = own.pop("extras_missing", False)
     own["audio_languages"] = facts["audio_languages"]

@@ -7,13 +7,13 @@ import pytest
 from app import jobs
 from app.jobs import MOVES, NotAllowed, Priority
 from app.youtube import Blocked, Inaccessible, Unavailable, YouTubeError
-from tests.test_bot_checks import BOT, IDS, downloads, one_at_a_time, pause, resume
+from tests.test_bot_checks import BOT, IDS, downloads, hold, one_at_a_time, release
 from tests.test_library import OTHER, VIDEO, add
 from tests.test_subscriptions import ids, seed_tab, subscribe
 
 STATUSES = ("queued", "paused", "running", "completed", "failed", "cancelled")
 SET_FIELDS = {
-    "paused": ", reason = 'asked'",
+    "paused": ", pause_reason = 'asked'",
     "running": ", started_at = '2026-01-01T00:00:00Z', attempts = 1",
     "completed": ", finished_at = '2026-01-01T00:00:00Z'",
     "failed": ", finished_at = '2026-01-01T00:00:00Z', reason = 'error', error = 'it broke'",
@@ -25,6 +25,7 @@ JOB_KEYS = {
     "status",
     "state",
     "reason",
+    "pause_reason",
     "origin",
     "waiting_on",
     "waits_until",
@@ -212,19 +213,68 @@ def test_run_now_skips_a_wait_and_keeps_the_attempts_and_the_error(archive):
     archive.wait_job(job_id)
 
 
-def test_run_now_is_refused_while_youtube_is_paused(archive):
+def test_run_now_is_refused_while_youtube_is_on_hold(archive):
     archive.youtube.add(VIDEO)
     archive.youtube.download_failures[VIDEO] = YouTubeError("HTTP Error 503: Service Unavailable")
     job_id = add(archive)["job_id"]
     archive.wait(lambda: archive.job(job_id)["state"] == "waiting")
-    pause(archive)
+    hold(archive)
     before = snapshot(archive, job_id)
     response = archive.client.post(f"/api/jobs/{job_id}/run-now")
-    assert response.status_code == 409 and "paused until" in response.json()["detail"]
+    assert response.status_code == 409
+    assert response.json()["detail"] == f"YouTube is on hold until {archive.gate.hold_ends}"
     assert snapshot(archive, job_id) == before
 
-    resume(archive)
+    release(archive)
     assert archive.client.post(f"/api/jobs/{job_id}/run-now").status_code == 200
+
+
+def extras_job(archive) -> int:
+    """An extras job for a video already archived, queued with the workers stopped."""
+    archive.youtube.add(OTHER)
+    archive.wait_job(add(archive, OTHER)["job_id"])
+    archive.call(archive.app.state.runner.stop)
+    video = archive.sql("SELECT id FROM videos WHERE youtube_id = ?", (OTHER,))[0]["id"]
+    return archive.call(
+        lambda: archive.app.state.runner.enqueue(
+            "extras", video_id=video, origin="user", actor="owner"
+        )
+    )
+
+
+def test_run_now_is_refused_while_subtitles_are_on_hold(archive):
+    job_id = extras_job(archive)
+    archive.call(archive.gate._extras_refused, "HTTP Error 429")
+    before = snapshot(archive, job_id)
+    response = archive.client.post(f"/api/jobs/{job_id}/run-now")
+    assert response.status_code == 409
+    assert (
+        response.json()["detail"] == f"Subtitles are on hold until {archive.gate.extras_hold_ends}"
+    )
+    assert snapshot(archive, job_id) == before
+
+
+def test_run_now_is_refused_for_a_subtitle_job_while_a_download_is_ready(archive):
+    job_id = extras_job(archive)
+    make_job(archive, "queued")
+    assert archive.job(job_id)["waiting_on"] == "downloads"
+    before = snapshot(archive, job_id)
+    response = archive.client.post(f"/api/jobs/{job_id}/run-now")
+    assert response.status_code == 409
+    assert response.json()["detail"] == "A subtitle job runs once no download is ready"
+    assert snapshot(archive, job_id) == before
+
+
+def test_run_now_still_clears_a_retry_or_a_premiere_wait(stopped):
+    retry, premiere = make_job(stopped, "queued"), make_job(stopped, "queued")
+    for job_id, reason in ((retry, "retry"), (premiere, "premiere")):
+        stopped.sql(
+            "UPDATE jobs SET run_after = '2099-01-01T00:00:00Z', reason = ? WHERE id = ?",
+            (reason, job_id),
+        )
+        assert stopped.job(job_id)["waiting_on"] == reason
+        assert stopped.client.post(f"/api/jobs/{job_id}/run-now").status_code == 200
+        assert stopped.job(job_id)["state"] == "queued"
 
 
 def test_run_now_puts_a_job_at_the_front_of_the_queue(stopped):
@@ -290,9 +340,9 @@ def test_a_waiting_job_names_what_it_waits_on_by_which_wait_ends_later(stopped):
         "retry",
     )
 
-    pause(stopped)  # six hours: the pause ends before 2099 but after a wait that is over
+    hold(stopped)  # six hours: the hold ends before 2099 but after a wait that is over
     soon_job, later_job = stopped.job(soon), stopped.job(later_one)
-    assert (soon_job["waiting_on"], soon_job["waits_until"]) == ("youtube", stopped.gate.resumes_at)
+    assert (soon_job["waiting_on"], soon_job["waits_until"]) == ("youtube", stopped.gate.hold_ends)
     assert (later_job["waiting_on"], later_job["waits_until"]) == ("retry", "2099-01-01T00:00:00Z")
     # The soonest comes first in the waiting list, as the later of its two ends.
     listed = stopped.client.get("/api/jobs", params={"status": "waiting"}).json()["items"]
@@ -302,7 +352,7 @@ def test_a_waiting_job_names_what_it_waits_on_by_which_wait_ends_later(stopped):
     assert stopped.job(later_one)["waiting_on"] == "youtube"
 
 
-def test_only_the_jobs_that_talk_to_youtube_wait_out_a_pause(archive):
+def test_only_the_jobs_that_talk_to_youtube_wait_out_a_hold(archive):
     seed_tab(archive, "video", ids("vid", 1))
     sub = subscribe(archive)
     archive.call(archive.app.state.runner.stop)
@@ -311,7 +361,7 @@ def test_only_the_jobs_that_talk_to_youtube_wait_out_a_pause(archive):
         "check": archive.client.post(f"/api/subscriptions/{sub['id']}/check").json()["job_id"],
         "scan": archive.client.post("/api/library/rescan").json()["job_id"],
     }
-    pause(archive)
+    hold(archive)
     for kind, job_id in queued.items():
         expected = "waiting" if kind in jobs.YOUTUBE_KINDS else "queued"
         assert archive.job(job_id)["state"] == expected, kind
@@ -409,12 +459,14 @@ def test_a_waiting_video_and_entry_carry_the_same_job_shape(archive):
     assert set(saved["job"]) == {
         "state",
         "reason",
+        "pause_reason",
         "waiting_on",
         "waits_until",
         "attempts",
         "max_attempts",
         "error",
     }
+    assert saved["job"]["pause_reason"] is None
     assert (saved["job"]["state"], saved["job"]["reason"]) == ("waiting", "retry")
     assert saved["job"]["waiting_on"] == "retry" and saved["job"]["max_attempts"] == 4
     assert saved["error_reason"] is None and saved["lost_at"] is None
@@ -442,7 +494,7 @@ def test_the_refused_message_is_the_jobs_error(archive):
     archive.youtube.add(VIDEO)
     archive.youtube.download_failures[VIDEO] = Blocked(BOT)
     job_id = add(archive)["job_id"]
-    archive.wait(lambda: archive.gate.paused)
+    archive.wait(lambda: archive.gate.held)
     job = archive.wait(lambda: (job := archive.job(job_id))["reason"] == "refused" and job)
     assert (job["error"], job["refusals"], job["attempts"]) == (BOT, 1, 0)
 
@@ -458,6 +510,7 @@ def test_a_pause_does_not_make_a_job_forget_what_it_was_waiting_for(archive):
     archive.call(archive.app.state.runner.stop)
     refused = make_job(archive, "queued")
     archive.sql("UPDATE jobs SET reason = 'refused', refusals = 1 WHERE id = ?", (refused,))
+    reasons = ["retry", "premiere", "refused"]
 
     def traits(job_id):
         job = archive.job(job_id)
@@ -466,33 +519,93 @@ def test_a_pause_does_not_make_a_job_forget_what_it_was_waiting_for(archive):
     for job_id in (*jobs_waiting, refused):
         before = traits(job_id)
         assert archive.client.post(f"/api/jobs/{job_id}/pause").status_code == 200
-        assert archive.job(job_id)["reason"] == "asked"
+        job = archive.job(job_id)
+        assert (job["state"], job["pause_reason"], job["reason"]) == ("paused", "asked", before[1])
         assert archive.client.post(f"/api/jobs/{job_id}/resume").status_code == 200
         assert traits(job_id) == before, job_id
-    assert [archive.job(job_id)["reason"] for job_id in (*jobs_waiting, refused)] == [
-        "retry",
-        "premiere",
-        "refused",
-    ]
+        assert archive.job(job_id)["pause_reason"] is None
+    assert [archive.job(job_id)["reason"] for job_id in (*jobs_waiting, refused)] == reasons
     # In bulk, too.
     everything = [*jobs_waiting, refused]
     assert archive.client.post("/api/jobs/pause", json={"ids": everything}).json() == {"paused": 3}
+    assert {archive.job(job_id)["pause_reason"] for job_id in everything} == {"asked"}
     assert archive.client.post("/api/jobs/resume", json={"ids": everything}).json() == {
         "resumed": 3
     }
-    assert [archive.job(job_id)["reason"] for job_id in everything] == [
-        "retry",
-        "premiere",
-        "refused",
-    ]
+    assert [archive.job(job_id)["reason"] for job_id in everything] == reasons
+    assert {archive.job(job_id)["pause_reason"] for job_id in everything} == {None}
 
 
 def test_a_job_that_was_not_waiting_comes_back_with_no_reason(stopped):
     job_id = make_job(stopped, "queued")
     assert stopped.client.post(f"/api/jobs/{job_id}/pause").status_code == 200
+    assert stopped.job(job_id)["pause_reason"] == "asked"
     assert stopped.client.post(f"/api/jobs/{job_id}/resume").status_code == 200
     job = stopped.job(job_id)
-    assert (job["reason"], job["state"]) == (None, "queued")
-    assert stopped.sql("SELECT resume_reason FROM jobs WHERE id = ?", (job_id,))[0] == {
-        "resume_reason": None
-    }
+    assert (job["reason"], job["pause_reason"], job["state"]) == (None, None, "queued")
+    assert "resume_reason" not in stopped.sql("SELECT * FROM jobs WHERE id = ?", (job_id,))[0]
+
+
+def test_a_paused_job_that_is_cancelled_keeps_no_pause_reason(stopped):
+    job_id = make_job(stopped, "queued")
+    stopped.client.post(f"/api/jobs/{job_id}/pause")
+    assert stopped.client.post(f"/api/jobs/{job_id}/cancel").status_code == 200
+    job = stopped.job(job_id)
+    assert (job["status"], job["pause_reason"]) == ("cancelled", None)
+
+
+def test_the_claim_takes_exactly_the_jobs_the_view_calls_queued(archive):
+    """Waiting is decided in one place: a job is claimed only while job_state says it is ready."""
+    runner = archive.app.state.runner
+    ready = extras_job(archive)  # no download in the way
+    runner._stopping = False  # the workers stay stopped, but a claim may be made
+    assert archive.job(ready)["state"] == "queued"
+    claimed = archive.call(runner._claim, ("extras",))
+    assert claimed and claimed["id"] == ready
+    archive.sql("UPDATE jobs SET status = 'queued', started_at = NULL WHERE id = ?", (ready,))
+
+    download = make_job(archive, "queued")  # a download ready to run holds the subtitle job back
+    assert archive.job(ready)["waiting_on"] == "downloads"
+    assert archive.call(runner._claim, ("extras",)) is None
+    archive.sql(
+        "UPDATE jobs SET status = 'paused', pause_reason = 'asked' WHERE id = ?", (download,)
+    )
+    assert archive.job(ready)["state"] == "queued"  # an owner-paused download doesn't count
+
+    archive.sql("UPDATE jobs SET status = 'queued', pause_reason = NULL WHERE id = ?", (download,))
+    archive.sql(
+        "UPDATE jobs SET run_after = '2099-01-01T00:00:00Z', reason = 'retry' WHERE id = ?",
+        (download,),
+    )
+    assert archive.job(ready)["state"] == "queued"  # nor one that is waiting on its own
+
+    archive.call(archive.gate._extras_refused, "HTTP Error 429")
+    assert archive.job(ready)["waiting_on"] == "extras"
+    assert archive.call(runner._claim, ("extras",)) is None
+    archive.call(archive.gate.release_extras)
+
+    hold(archive)
+    assert archive.job(ready)["waiting_on"] == "youtube"
+    assert archive.call(runner._claim, ("extras",)) is None
+    release(archive)
+    assert archive.call(runner._claim, ("extras",))["id"] == ready
+
+
+def test_the_latest_end_names_the_wait_and_a_tie_goes_to_youtube_then_subtitles(archive):
+    job_id = extras_job(archive)
+    archive.call(archive.gate._extras_refused, "HTTP Error 429")  # a day
+    hold(archive, hours=1)
+    assert archive.job(job_id)["waiting_on"] == "extras"  # the later end
+    assert archive.job(job_id)["waits_until"] == archive.gate.extras_hold_ends
+    hold(archive, hours=48)
+    assert archive.job(job_id)["waiting_on"] == "youtube"
+    archive.sql("UPDATE youtube_hold SET extras_held_until = held_until")
+    assert archive.job(job_id)["waiting_on"] == "youtube"  # a tie
+    archive.sql(
+        "UPDATE jobs SET run_after = (SELECT held_until FROM youtube_hold), reason = 'retry'"
+    )
+    assert archive.job(job_id)["waiting_on"] == "youtube"
+    archive.sql("UPDATE youtube_hold SET held_until = NULL")
+    assert archive.job(job_id)["waiting_on"] == "extras"
+    archive.sql("UPDATE youtube_hold SET extras_held_until = NULL")
+    assert archive.job(job_id)["waiting_on"] == "retry"

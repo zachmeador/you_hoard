@@ -185,6 +185,23 @@ def test_media_comes_first_and_everything_else_is_best_effort(stubbed, tmp_path)
     assert not sponsorblock.processed  # the lookup only reads segments; nothing is processed
     assert {"status": "processing"} in progress
     assert "extras_missing" not in info["_youhoard"]
+    assert info["_youhoard"]["chat_saved"] is True
+
+
+def test_a_download_while_subtitles_are_on_hold_asks_for_none_and_notes_them_missing(
+    stubbed, tmp_path
+):
+    request = DownloadRequest(
+        "dQw4w9WgXcQ", tmp_path / "work", "360p", ["en", "de"], False, live_chat=True
+    )
+    adapter = YouTube(request_interval=0)
+    adapter.extras_held = lambda: True
+    info = asyncio.run(adapter.download(request, lambda _: None, threading.Event()))
+
+    assert not any(stub.params.get("writesubtitles") for stub in Stub.instances)
+    assert (tmp_path / "work" / "media.mp4").exists()
+    assert info["_youhoard"]["subtitles"] == [] and info["_youhoard"]["extras_missing"] is True
+    assert "refused" not in info["_youhoard"] and "chat_saved" not in info["_youhoard"]
 
 
 def test_a_failed_language_is_left_out_not_fatal(stubbed, tmp_path):
@@ -245,27 +262,27 @@ def test_a_cancel_before_extraction_finishes_stops_early(stubbed, tmp_path):
     assert len(Stub.instances) == 1
 
 
-def test_a_pause_that_begins_during_a_transfer_stops_it_at_its_next_request(
+def test_a_hold_that_begins_during_a_transfer_stops_it_at_its_next_request(
     stubbed, tmp_path, monkeypatch
 ):
-    paused = threading.Event()
+    held = threading.Event()
     asked: list[bool] = []
 
-    def pause_during_the_first_piece(self, url: str) -> None:
+    def hold_during_the_first_piece(self, url: str) -> None:
         Stub.requests.append(url)
         if "videoplayback" in url:
-            paused.set()
+            held.set()
 
     def before_call() -> None:
-        asked.append(paused.is_set())
-        if paused.is_set():
-            raise youtube.Paused("2999-01-01T00:00:00Z")
+        asked.append(held.is_set())
+        if held.is_set():
+            raise youtube.Held("2999-01-01T00:00:00Z")
 
-    monkeypatch.setattr(Stub, "urlopen", pause_during_the_first_piece)
+    monkeypatch.setattr(Stub, "urlopen", hold_during_the_first_piece)
     adapter = YouTube(request_interval=0)
     adapter.before_call = before_call
     request = DownloadRequest("dQw4w9WgXcQ", tmp_path / "work", "best", [], False)
-    with pytest.raises(youtube.Paused):
+    with pytest.raises(youtube.Held):
         asyncio.run(adapter.download(request, lambda _: None, threading.Event()))
     assert [url for url in Stub.requests if "videoplayback" in url] == [
         "https://rr1.googlevideo.com/videoplayback?piece=0"

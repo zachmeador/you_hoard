@@ -9,10 +9,11 @@
     failedNote,
     jobResult,
     jobTook,
-    PAUSE_TITLES,
+    HOLD_TITLES,
     pausedWhy,
     refusalCount,
     refusalWords,
+    times,
     waitingWhy
   } from '../lib/jobs.js'
   import { jobItemTitle } from '../lib/format.js'
@@ -47,7 +48,7 @@
     failed: 'failed',
     history: ['completed', 'cancelled']
   }
-  const PAUSES = [
+  const HOLDS = [
     { hours: 1, label: 'For an hour' },
     { hours: 6, label: 'For 6 hours' },
     { hours: 24, label: 'For a day' },
@@ -113,7 +114,7 @@
   /** Downloads rest between one another; with every slot busy the rest isn't what holds the next one. */
   const resting = $derived(
     !!queue.downloadRestUntil &&
-      !queue.youtubePausedUntil &&
+      !queue.youtubeHeldUntil &&
       downloads.length < slots &&
       items('queued').some((job) => job.kind === 'download')
   )
@@ -212,10 +213,10 @@
   }
 
   /** @param {number} hours */
-  async function pauseYoutube(hours) {
+  async function holdYoutube(hours) {
     try {
-      await api.jobs.pauseYoutube(hours)
-      notify.success('YouTube work paused')
+      await api.jobs.holdYoutube(hours)
+      notify.success('YouTube work on hold')
       await refresh(true)
       queue.refresh().catch(() => {})
     } catch (e) {
@@ -223,10 +224,21 @@
     }
   }
 
-  async function resumeYoutube() {
+  async function releaseYoutube() {
     try {
-      await api.jobs.resumeYoutube()
-      notify.success('YouTube work resumed')
+      await api.jobs.releaseYoutube()
+      notify.success('YouTube hold ended')
+      await refresh(true)
+      queue.refresh().catch(() => {})
+    } catch (e) {
+      notify.error(e)
+    }
+  }
+
+  async function releaseExtras() {
+    try {
+      await api.jobs.releaseExtras()
+      notify.success('Trying subtitles again')
       await refresh(true)
       queue.refresh().catch(() => {})
     } catch (e) {
@@ -336,7 +348,7 @@
   <a class="lnk" href={href('/activity', { job: job.id })}>History</a>
 {/snippet}
 
-{#snippet until()}All YouTube work waits until {whenShort(queue.youtubePausedUntil, clock.now)} ({rel(queue.youtubePausedUntil, clock.now)}){/snippet}
+{#snippet until()}All YouTube work waits until {whenShort(queue.youtubeHeldUntil, clock.now)} ({rel(queue.youtubeHeldUntil, clock.now)}){/snippet}
 
 {#snippet foot(/** @type {Section} */ section)}
   {#if view}
@@ -386,18 +398,18 @@
     <div class="k">combined speed</div>
   </div>
   <div class="bulk">
-    <Menu label="Pause all YouTube work" text="Pause YouTube" icon="clock">
+    <Menu label="Hold all YouTube work" text="Hold YouTube work" icon="clock">
       {#snippet children(close)}
-        {#each PAUSES as pause (pause.hours)}
+        {#each HOLDS as hold (hold.hours)}
           <button
             type="button"
             role="menuitem"
             onclick={() => {
               close()
-              pauseYoutube(pause.hours)
+              holdYoutube(hold.hours)
             }}
           >
-            {pause.label}
+            {hold.label}
           </button>
         {/each}
       {/snippet}
@@ -416,26 +428,41 @@
   </div>
 </div>
 
-{#if queue.youtubePausedUntil}
-  {@const cause = queue.youtubePauseCause ?? 'asked'}
-  <div class="callout qpause">
+{#if queue.youtubeHeldUntil}
+  {@const cause = queue.youtubeHoldCause ?? 'asked'}
+  <div class="callout qhold">
     <Icon name="clock" class="mk" />
     <div>
-      <span class="ttl2">{PAUSE_TITLES[cause]}</span>
-      {#if cause !== 'asked' && queue.youtubePauseReason}
-        <q>{cause === 'failures' ? queue.youtubePauseReason : refusalWords(queue.youtubePauseReason)}</q>
+      <span class="ttl2">{HOLD_TITLES[cause]}</span>
+      {#if cause !== 'asked' && queue.youtubeHoldReason}
+        <q>{cause === 'failures' ? queue.youtubeHoldReason : refusalWords(queue.youtubeHoldReason)}</q>
       {/if}
       {#if cause === 'refused'}
         {@render until()}. The wait grows if YouTube keeps refusing.
-      {:else if cause === 'extras'}
-        The video was saved; its subtitles or chat are fetched after the pause. {@render until()}.
       {:else if cause === 'failures'}
         {@render until()}. It may be a refusal YouHoard can't read, or the connection. The wait grows if calls keep failing.
       {:else}
         {@render until()}, as you asked.
       {/if}
       <div class="acts">
-        <button type="button" class="btn" onclick={resumeYoutube}>Resume now</button>
+        <button type="button" class="btn" onclick={releaseYoutube}>End hold</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if queue.extrasHeldUntil}
+  <div class="callout qhold">
+    <Icon name="clock" class="mk" />
+    <div>
+      <span class="ttl2">
+        Subtitles and live chat are on hold until {whenShort(queue.extrasHeldUntil, clock.now)} ({rel(queue.extrasHeldUntil, clock.now)})
+      </span>
+      {#if queue.extrasHoldReason}<q>{refusalWords(queue.extrasHoldReason)}</q>{/if}
+      {queue.extrasRefusals > 1 ? `YouTube refused them ${times(queue.extrasRefusals)} in a row.` : 'YouTube refused one.'} Videos
+      keep downloading, and their subtitles are fetched after the hold.
+      <div class="acts">
+        <button type="button" class="btn" onclick={releaseExtras}>Try subtitles now</button>
       </div>
     </div>
   </div>
@@ -502,14 +529,19 @@
           {@const link = itemLink(job)}
           <tr class:picked={picked.has(job.id)}>
             <td class="c-pick keep">{@render pick(job, title)}</td>
-            <td class="c-when wt"><b>{whenShort(job.waits_until, clock.now)}</b><span>{rel(job.waits_until, clock.now)}</span></td>
+            <td class="c-when wt">
+              {#if job.waits_until}<b>{whenShort(job.waits_until, clock.now)}</b><span>{rel(job.waits_until, clock.now)}</span>
+              {:else}<b>—</b>{/if}
+            </td>
             <td class="c-main keep">
               {#if link}<a class="ttl" href={link}>{title}</a>{:else}<span class="ttl">{title}</span>{/if}
               <div class="why">{waitingWhy(job)}</div>
-              <div class="m-meta">Until {whenShort(job.waits_until, clock.now)} ({rel(job.waits_until, clock.now)}) · {@render historyLink(job)}</div>
+              <div class="m-meta">
+                {#if job.waits_until}Until {whenShort(job.waits_until, clock.now)} ({rel(job.waits_until, clock.now)}) · {/if}{@render historyLink(job)}
+              </div>
             </td>
             <td class="c-act c-side keep">
-              {#if !queue.youtubePausedUntil}
+              {#if job.waiting_on === 'retry' || job.waiting_on === 'premiere'}
                 <button type="button" class="btn sm quiet" aria-label="Run now: {title}" onclick={() => runNow(job)}>Run now</button>
               {/if}
               {@render historyIcon(job, title)}
@@ -549,13 +581,12 @@
             <td class="c-pos num">{startOf('queued') + i + 1}</td>
             <td class="c-main keep">
               {#if link}<a class="ttl" href={link}>{title}</a>{:else}<span class="ttl">{title}</span>{/if}
-              {#if job.kind === 'extras'}<div class="why">Runs when no download is ready</div>
-              {:else if job.refusals > 0}<div class="why">{refusalCount(job.refusals)}, so it moved back</div>{/if}
+              {#if job.refusals > 0}<div class="why">{refusalCount(job.refusals)}, so it moved back</div>{/if}
               <div class="m-meta">{JOB_KINDS[job.kind]} · added {rel(job.created_at, clock.now)} · {@render historyLink(job)}</div>
             </td>
             <td class="num c-added">{rel(job.created_at, clock.now)}</td>
             <td class="c-act c-side keep">
-              {#if job.refusals > 0 && !queue.youtubePausedUntil}
+              {#if job.refusals > 0}
                 <button type="button" class="btn sm quiet" aria-label="Run now: {title}" onclick={() => runNow(job)}>Run now</button>
               {/if}
               <button type="button" class="btn sm quiet" aria-label="Pause {title}" onclick={() => jobAction(job, 'pause')}>
@@ -598,7 +629,7 @@
               {#if link}<a class="ttl" href={link}>{title}</a>{:else}<span class="ttl">{title}</span>{/if}
               <div class="why">
                 {pausedWhy(job)}
-                {#if job.reason === 'subscription_off' && job.via_subscription}
+                {#if job.pause_reason === 'subscription_off' && job.via_subscription}
                   · <a class="lnk" href={href(`/subscriptions/${job.via_subscription.id}`)}>{job.via_subscription.title}</a>
                 {/if}
               </div>

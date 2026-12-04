@@ -19,7 +19,7 @@ from app.events import record
 from app.gate import YouTubeGate
 from app.jobs import JobNotFound, JobRunner, NotAllowed
 from app.settings import Settings
-from app.youtube import Paused, YouTube
+from app.youtube import Held, YouTube
 
 DIST = Path(__file__).resolve().parent / "app" / "static" / "dist"
 
@@ -50,7 +50,7 @@ def create_app(youtube: YouTube | None = None) -> FastAPI:
         await db.migrate()
         app.state.db = db
         app.state.settings = Settings(db)
-        app.state.youtube = YouTubeGate(youtube or YouTube(), db)
+        app.state.youtube = YouTubeGate(youtube or YouTube(), db, app.state.settings)
         await app.state.youtube.load()
         app.state.runner = JobRunner(db, app.state.youtube, app.state.settings)
         await record(db, "app.started", actor="app", detail=__version__)
@@ -63,10 +63,10 @@ def create_app(youtube: YouTube | None = None) -> FastAPI:
 
     app = FastAPI(title="YouHoard", version=__version__, lifespan=lifespan)
 
-    @app.exception_handler(Paused)
-    async def youtube_paused(request: Request, error: Paused):
+    @app.exception_handler(Held)
+    async def youtube_held(request: Request, error: Held):
         return JSONResponse(
-            status_code=503, content={"detail": str(error), "resumes_at": error.until}
+            status_code=503, content={"detail": str(error), "held_until": error.until}
         )
 
     @app.exception_handler(NotAllowed)

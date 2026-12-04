@@ -1,4 +1,4 @@
-/** @import { Job, JobCounts, PauseCause } from './types' */
+/** @import { Job, JobCounts, HoldCause } from './types' */
 import { api } from './api.js'
 
 /** @returns {JobCounts} */
@@ -16,12 +16,18 @@ class QueueState {
   counts = $state(emptyCounts())
   /** @type {Job[]} */
   running = $state([])
-  /** When YouTube work resumes, while it's paused. @type {string | null} */
-  youtubePausedUntil = $state(null)
-  /** What started the pause. @type {PauseCause | null} */
-  youtubePauseCause = $state(null)
-  /** The words behind the pause: what YouTube said, or why downloads stopped. @type {string | null} */
-  youtubePauseReason = $state(null)
+  /** When YouTube work may continue, while it's on hold. @type {string | null} */
+  youtubeHeldUntil = $state(null)
+  /** What started the hold. @type {HoldCause | null} */
+  youtubeHoldCause = $state(null)
+  /** The words behind the hold: what YouTube said, or why downloads stopped. @type {string | null} */
+  youtubeHoldReason = $state(null)
+  /** When subtitles and live chat may be asked for again, while they're on hold. @type {string | null} */
+  extrasHeldUntil = $state(null)
+  /** What YouTube said when it refused them. @type {string | null} */
+  extrasHoldReason = $state(null)
+  /** How many times in a row YouTube has refused them. */
+  extrasRefusals = $state(0)
   /** When the next download may start, while downloads rest between one another. @type {string | null} */
   downloadRestUntil = $state(null)
 
@@ -46,9 +52,12 @@ class QueueState {
   async refresh() {
     const res = await api.jobs.list({ status: 'running', limit: 50 })
     this.counts = { ...emptyCounts(), ...res.counts }
-    this.youtubePausedUntil = res.youtube_paused_until ?? null
-    this.youtubePauseCause = res.youtube_pause_cause ?? null
-    this.youtubePauseReason = res.youtube_pause_reason ?? null
+    this.youtubeHeldUntil = res.youtube_held_until ?? null
+    this.youtubeHoldCause = res.youtube_hold_cause ?? null
+    this.youtubeHoldReason = res.youtube_hold_reason ?? null
+    this.extrasHeldUntil = res.extras_held_until ?? null
+    this.extrasHoldReason = res.extras_hold_reason ?? null
+    this.extrasRefusals = res.extras_refusals ?? 0
     this.downloadRestUntil = res.download_rest_until ?? null
     this.running = res.items
   }

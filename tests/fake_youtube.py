@@ -184,6 +184,10 @@ class FakeYouTube:
         # What reading a video's data raises when an extras job asks for it.
         self.extras_failures: dict[str, Exception] = {}
         self.source_failure: Exception | None = None
+        # The videos whose subtitles or chat a download asked YouTube for.
+        self.extras_asked: list[str] = []
+        # The gate replaces it, as it does the adapter's: whether subtitles are on hold.
+        self.extras_held = lambda: False
         self.hold = threading.Event()
         self.write_media = True
         self.verified = True
@@ -302,7 +306,13 @@ class FakeYouTube:
             info["acodec"] = audio[0]["acodec"]
 
         tracks = plan_subtitles(info, request.subtitle_languages, request.auto_captions)
-        extras = self.fetch_files(video, workdir, tracks, wants_chat(info, request.live_chat))
+        chat = wants_chat(info, request.live_chat)
+        if (tracks or chat) and self.extras_held():
+            extras = Extras(missing=tracks, chat_missing=chat)
+        else:
+            if tracks or chat:
+                self.extras_asked.append(request.youtube_id)
+            extras = self.fetch_files(video, workdir, tracks, chat)
         if request.comments:
             info["comments"] = video.comments or [{"id": "c1", "text": "First", "author": "Viewer"}]
         if request.sponsorblock and video.sponsor_segments is not None:
@@ -313,6 +323,8 @@ class FakeYouTube:
         info["_youhoard"] = {"subtitles": [track.as_dict() for track in extras.saved]}
         if extras.refused:
             info["_youhoard"]["refused"] = extras.refused
+        if extras.chat:
+            info["_youhoard"]["chat_saved"] = True
         if extras.incomplete:
             info["_youhoard"]["extras_missing"] = True
         return json.loads(json.dumps(info))
@@ -336,7 +348,13 @@ class FakeYouTube:
         missing = [track for track in tracks if track not in saved]
         chat_missing = chat and not chat_saved
         lost = {track.source for track in missing} - {TRANSLATED}
-        return Extras(saved, refused if lost or chat_missing else None, missing, chat_missing)
+        return Extras(
+            saved,
+            refused if lost or chat_missing else None,
+            missing,
+            chat_missing,
+            chat=chat and not chat_missing,
+        )
 
     async def fetch_extras(
         self,

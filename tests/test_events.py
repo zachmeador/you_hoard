@@ -4,11 +4,13 @@ import argparse
 import logging
 import sqlite3
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app import pace, trash
 from app.__main__ import rescan
 from app.config import config
+from app.gate import span
 from app.youtube import Blocked, Unavailable, YouTubeError
 from main import create_app
 from tests.fake_youtube import FakeYouTube
@@ -16,10 +18,10 @@ from tests.test_bot_checks import (
     BOT,
     IDS,
     RATE_LIMIT,
-    pause,
+    hold,
     queue_stopped,
     refuse,
-    resume,
+    release,
 )
 from tests.test_job_moves import make_job
 from tests.test_library import OTHER, VIDEO, add
@@ -157,31 +159,31 @@ def test_a_refusal_is_recorded_for_the_job_and_for_youtube(archive):
     archive.youtube.add(VIDEO)
     archive.youtube.download_failures[VIDEO] = Blocked(BOT)
     job_id = add(archive)["job_id"]
-    archive.wait(lambda: archive.gate.paused)
+    archive.wait(lambda: archive.gate.held)
     archive.wait(lambda: any(e["event"] == "job.refused" for e in archive.events()))
 
     refused = latest(archive, "job.refused")
     assert (refused["actor"], refused["reason"], refused["detail"]) == ("app", "refused", BOT)
     assert refused["job_id"] == job_id
-    paused = latest(archive, "youtube.refused")
-    assert (paused["actor"], paused["job_id"]) == ("app", None)
-    assert BOT in paused["detail"] and "waits 60 minutes" in paused["detail"]
-    assert paused["detail"].startswith("YouTube refused a request;")
+    held = latest(archive, "youtube.refused")
+    assert (held["actor"], held["job_id"]) == ("app", None)
+    assert BOT in held["detail"] and "on hold for 1 hour" in held["detail"]
+    assert held["detail"].startswith("YouTube refused a request;")
 
 
-def test_pausing_and_resuming_youtube_are_the_owners(archive):
-    pause(archive, hours=2)
-    resume(archive)
+def test_holding_and_releasing_youtube_are_the_owners(archive):
+    hold(archive, hours=2)
+    release(archive)
     assert [(e["event"], e["actor"]) for e in archive.events(group="youtube")] == [
-        ("youtube.resumed", "owner"),
-        ("youtube.paused", "owner"),
+        ("youtube.released", "owner"),
+        ("youtube.held", "owner"),
     ]
-    paused = archive.events(group="youtube")[1]
-    assert paused["detail"] == "Paused on request; all YouTube work waits 120 minutes"
+    held = archive.events(group="youtube")[1]
+    assert held["detail"] == "All YouTube work is on hold for 2 hours"
     # Nothing changed, so nothing is recorded.
-    resume(archive)
-    pause(archive, hours=2)
-    pause(archive, hours=1)
+    release(archive)
+    hold(archive, hours=2)
+    hold(archive, hours=1)
     assert len(archive.events(group="youtube")) == 3
 
 
@@ -190,10 +192,11 @@ def test_a_refused_extra_and_a_run_of_failures_are_recorded_as_the_apps(archive)
     archive.youtube.add(kept, refused_extras=RATE_LIMIT)
     archive.wait_job(add(archive, kept)["job_id"])
     archive.youtube.videos[kept].refused_extras = None  # the job that fetches them can succeed
-    refused = latest(archive, "youtube.extras_refused")
-    assert (refused["actor"], refused["job_id"]) == ("app", None)
-    assert RATE_LIMIT in refused["detail"] and "waits 60 minutes" in refused["detail"]
-    resume(archive)
+    held = latest(archive, "youtube.extras_held")
+    assert (held["actor"], held["job_id"]) == ("app", None)
+    assert RATE_LIMIT in held["detail"] and "subtitles are on hold for 1 day" in held["detail"]
+    assert archive.client.post("/api/jobs/release-extras").status_code == 200
+    assert latest(archive, "youtube.extras_released")["actor"] == "owner"
 
     failing = [f"failure{n:04d}" for n in range(pace.FAILURE_STREAK)]
     for youtube_id in failing:
@@ -206,7 +209,7 @@ def test_a_refused_extra_and_a_run_of_failures_are_recorded_as_the_apps(archive)
         streak["actor"] == "app"
         and f"{pace.FAILURE_STREAK} different downloads in a row failed" in streak["detail"]
     )
-    assert archive.client.get("/api/jobs").json()["youtube_pause_cause"] == "failures"
+    assert archive.client.get("/api/jobs").json()["youtube_hold_cause"] == "failures"
 
 
 def test_jobs_a_restart_brings_back_are_returned_and_say_so(archive):
@@ -351,7 +354,7 @@ def test_events_page_newest_first_by_id(archive):
     archive.youtube.add(VIDEO)
     archive.wait_job(add(archive)["job_id"])  # queued, started, completed
     for n in range(2):
-        pause(archive, hours=1 + n)
+        hold(archive, hours=1 + n)
     everything = archive.events()
     assert [e["id"] for e in everything] == sorted((e["id"] for e in everything), reverse=True)
 
@@ -375,13 +378,13 @@ def test_events_filter_by_what_they_are_about_and_by_group(archive):
     archive.youtube.add(VIDEO)
     video = add(archive)
     archive.wait_job(video["job_id"])
-    pause(archive)
+    hold(archive)
 
     def names(**params):
         return {e["event"] for e in archive.events(**params)}
 
-    assert names(group="youtube") == {"youtube.paused"}
-    assert "job.completed" in names(group="jobs") and "youtube.paused" not in names(group="jobs")
+    assert names(group="youtube") == {"youtube.held"}
+    assert "job.completed" in names(group="jobs") and "youtube.held" not in names(group="jobs")
     assert names(group="app") == {"app.started"}
     assert names(job_id=video["job_id"]) == {"job.queued", "job.started", "job.completed"}
     assert names(video_id=video["id"]) == names(job_id=video["job_id"])
@@ -417,9 +420,10 @@ def test_an_event_has_the_shape_the_contract_gives_it(archive):
 
 
 def test_the_system_page_reports_the_pace_and_how_much_was_done(archive, monkeypatch):
-    monkeypatch.setattr(pace, "REST", {"download": (120.0, 240.0), "check": (20.0, 40.0)})
+    monkeypatch.setattr(pace, "REST", {"check": (20.0, 40.0)})
+    monkeypatch.setattr(pace, "DOWNLOAD_REST_SPREAD", (0.75, 1.25))
     system = archive.client.get("/api/system").json()
-    assert system["pace"] == {"download_rest": [120, 240], "check_rest": [20, 40]}
+    assert system["pace"] == {"download_rest": [2700, 4500], "check_rest": [20, 40]}
     assert system["activity"] == {
         "downloads_last_hour": 0,
         "downloads_last_day": 0,
@@ -427,6 +431,7 @@ def test_the_system_page_reports_the_pace_and_how_much_was_done(archive, monkeyp
         "last_refusal_at": None,
     }
     monkeypatch.setattr(pace, "REST", dict.fromkeys(pace.REST, (0.0, 0.0)))
+    monkeypatch.setattr(pace, "DOWNLOAD_REST_SPREAD", (0.0, 0.0))
     for youtube_id in (VIDEO, OTHER):
         archive.youtube.add(youtube_id)
         archive.wait_job(add(archive, youtube_id)["job_id"])
@@ -444,3 +449,12 @@ def test_the_system_page_reports_the_pace_and_how_much_was_done(archive, monkeyp
         "running": 0,
         "failed": 0,
     }
+
+
+@pytest.mark.parametrize(
+    ("seconds", "words"),
+    [(30, "1 minute"), (45 * 60, "45 minutes"), (3599, "1 hour"), (5 * 3600, "5 hours"),
+     (86399, "1 day"), (7 * 86400, "7 days")],
+)  # fmt: skip
+def test_a_hold_says_how_long_in_the_largest_unit_it_reaches(seconds, words):
+    assert span(seconds) == words

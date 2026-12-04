@@ -9,7 +9,7 @@ from app import events
 from app.artwork import save_channel_art
 from app.db import dumps, fetch_all, fetch_one, loads, now
 from app.events import Actor
-from app.jobs import JobRunner, Priority, Reason
+from app.jobs import JobRunner, PauseReason, Priority
 from app.library import ensure_video, upsert_channel
 from app.youtube import NOT_READY, Cancelled, Source
 
@@ -228,14 +228,14 @@ async def subscription_changed(
     if downloading(before) and not downloading(after):
         ids = await policy_downloads(conn, subscription_id, "queued")
         paused = await runner.pause_many(
-            ids, actor=actor, reason=Reason.SUBSCRIPTION_OFF, conn=conn
+            ids, actor=actor, pause_reason=PauseReason.SUBSCRIPTION_OFF, conn=conn
         )
         detail = f"{paused} downloads paused"
         await events.record(
             conn, "subscription.off", actor=actor, subscription_id=subscription_id, detail=detail
         )
     elif downloading(after) and not downloading(before):
-        ids = await policy_downloads(conn, subscription_id, "paused", Reason.SUBSCRIPTION_OFF)
+        ids = await policy_downloads(conn, subscription_id, "paused", PauseReason.SUBSCRIPTION_OFF)
         resumed = await runner.resume_many(ids, actor=actor, conn=conn)
         detail = f"{resumed} downloads resumed"
         await events.record(
@@ -256,14 +256,18 @@ async def subscription_changed(
 
 
 async def policy_downloads(
-    conn: aiosqlite.Connection, subscription_id: int, status: str, reason: Reason | None = None
+    conn: aiosqlite.Connection,
+    subscription_id: int,
+    status: str,
+    pause_reason: PauseReason | None = None,
 ) -> list[int]:
-    """The ids of the downloads a subscription's policy queued that are in this status."""
+    """The ids of the downloads a subscription's policy queued that are in this status, and for
+    paused ones, optionally paused for this reason."""
     rows = await fetch_all(
         conn,
         "SELECT id FROM jobs WHERE kind = 'download' AND origin = 'policy' "
-        "AND via_subscription_id = ? AND status = ? AND (? IS NULL OR reason = ?) ORDER BY id",
-        (subscription_id, status, reason, reason),
+        "AND via_subscription_id = ? AND status = ? AND (? IS NULL OR pause_reason = ?) ORDER BY id",
+        (subscription_id, status, pause_reason, pause_reason),
     )
     return [row["id"] for row in rows]
 

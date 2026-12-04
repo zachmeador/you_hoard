@@ -17,7 +17,8 @@ Actor = Literal["owner", "app", "cli"]
 # The prefixes of the events in each group; any other event belongs to the "app" group.
 GROUPS = {"jobs": ("job", "jobs"), "youtube": ("youtube",)}
 # What the system page counts as YouTube refusing: the gate's own events and a job it turned away.
-REFUSALS = ("youtube.refused", "youtube.extras_refused", "job.refused")
+# youtube.extras_refused is what an earlier version recorded for a refused subtitle.
+REFUSALS = ("youtube.refused", "youtube.extras_held", "youtube.extras_refused", "job.refused")
 
 
 async def record(

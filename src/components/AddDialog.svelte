@@ -2,7 +2,7 @@
   /** @import { DownloadPolicy, ResolvedSource, ResolvedVideo, VideoType } from '../lib/types' */
   import { onMount, untrack } from 'svelte'
   import { api, errorMessage } from '../lib/api.js'
-  import { compact, dmy, dur, interval } from '../lib/format.js'
+  import { compact, dmy, dur, interval, whenShort } from '../lib/format.js'
   import { emptyOverrides, subscriptionOverrides, videoOptions } from '../lib/overrides.js'
   import { href } from '../lib/router.svelte.js'
   import { librarySettings } from '../lib/settings.svelte.js'
@@ -135,7 +135,8 @@
       const video = await api.videos.add(input.url, videoOptions(overrides))
       videosChanged()
       channelsChanged()
-      notify.success(`Added “${video.title}”. Download queued.`)
+      if (preview?.held_until) notify.success(`Queued ${video.youtube_id}. It downloads when YouTube's hold ends.`)
+      else notify.success(`Added “${video.title}”. Download queued.`)
       dialog?.close()
     } catch (e) {
       error = errorMessage(e)
@@ -225,7 +226,12 @@
           <a class="btn primary" href={href(`/video/${preview.existing.video_id}`)} onclick={() => dialog?.close()}>Open it</a>
         </div>
       {:else}
-        {#if preview.live_status && NOT_YET[preview.live_status]}
+        {#if preview.held_until}
+          <div class="known">
+            YouTube is on hold until {whenShort(preview.held_until)}, so there's no preview. You can still queue it: the
+            download starts when the hold ends and brings the title and details.
+          </div>
+        {:else if preview.live_status && NOT_YET[preview.live_status]}
           <div class="known">{NOT_YET[preview.live_status]}</div>
         {/if}
         {@render options()}

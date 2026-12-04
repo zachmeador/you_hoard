@@ -52,7 +52,7 @@ Videos disappear from YouTube all the time: channels get deleted, uploads go pri
 **Run**
 - A live queue with progress, pause, cancel and retry. Failed downloads retry with backoff.
 - Every paused, waiting or failed job says why, and an **Activity** page keeps the record of what the app did.
-- Gentle with YouTube: one download at a time by default, with a few minutes' rest between them. A bot check or a 429 pauses all YouTube work, lookups included, for an hour (longer if YouTube keeps asking), and stops calls already under way at their next request. So does a run of failures nothing explains. The pause and the rests hold across restarts. You can pause it yourself from the Queue page too.
+- Gentle with YouTube: one download at a time, an hour apart by default (set it on the System page), so a queue of a thousand videos finishes in weeks instead of getting the connection blocked. A bot check or a 429 puts all YouTube work on hold, lookups included, for an hour (longer if YouTube keeps asking), and stops calls already under way at their next request. So does a run of failures nothing explains. A refused subtitle or live chat holds only subtitles, for a day or more, while videos and checks carry on. The holds and the rests last across restarts, and you can put YouTube on hold yourself, or end either hold early, from the Queue page.
 - Your copy stays when a video leaves YouTube, and the library can filter for videos known to be gone.
 - Removed files go to a trash for 30 days, and you can restore them from the video's page. Turn the trash off in **System** to delete right away.
 - A rescan refuses to mark most of the library missing, so an unmounted or mistyped media folder can't scramble it.
@@ -207,7 +207,7 @@ YouHoard has a single account and is meant for a trusted network: your LAN, a VP
 
 - **One process.** FastAPI serves the API and the Svelte frontend. A job runner inside it handles downloads, subscription checks and library scans, with a scheduler tick every 30 seconds. Run one process, not several workers.
 - **SQLite is the index.** Migrations are numbered SQL files. A video's status (archived, downloading, queued, failed, missing) is derived from durable facts plus its latest job, so there's no second state machine to keep in sync.
-- **yt-dlp is the only door to YouTube** (`app/youtube.py`). Downloads run in two phases: the media must succeed, while subtitles, chat and SponsorBlock are best effort. A refused subtitle or chat pauses YouTube work for an hour, and a job fetches what the video missed afterwards.
+- **yt-dlp is the only door to YouTube** (`app/youtube.py`). Downloads run in two phases: the media must succeed, while subtitles, chat and SponsorBlock are best effort. A refused subtitle or chat puts subtitles and chat on hold for a day or more, and a job fetches what the video missed once it ends.
 - **Tests use a fake YouTube,** so the suite is fast and offline. That proves the app, not YouTube compatibility; live checks do that.
 
 [DESIGN.md](DESIGN.md) has the details: the data model, subscription policies, the download pipeline and the importer.

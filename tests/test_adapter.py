@@ -25,7 +25,7 @@ from app.youtube import (
     Call,
     DownloadRequest,
     Extras,
-    Paused,
+    Held,
     Unavailable,
     YouTube,
     _channel_source,
@@ -323,21 +323,21 @@ def test_once_youtube_refuses_a_track_the_rest_are_not_asked_for(tmp_path, capti
     assert captions.asked == ["/limited"]
 
 
-def test_a_pause_stops_the_extras_at_their_next_request(tmp_path, captions):
+def test_a_hold_stops_the_extras_at_their_next_request(tmp_path, captions):
     asked: list[bool] = []
 
-    def pause_after_the_first() -> None:
+    def hold_after_the_first() -> None:
         asked.append(True)
         if len(asked) > 1:
-            raise Paused("2999-01-01T00:00:00Z")
+            raise Held("2999-01-01T00:00:00Z")
 
-    with pytest.raises(youtube.StoppedByPause):
+    with pytest.raises(youtube.StoppedByHold):
         fetch_extras(
             tmp_path,
             captions,
             ("en", UPLOADED, "/ok"),
             ("de", UPLOADED, "/ok"),
-            before_request=pause_after_the_first,
+            before_request=hold_after_the_first,
         )
     assert captions.asked == ["/ok"]
     assert (tmp_path / "media.en.vtt").is_file()  # kept for when the download picks up again
@@ -346,10 +346,10 @@ def test_a_pause_stops_the_extras_at_their_next_request(tmp_path, captions):
 def test_requests_elsewhere_pass_whatever_the_gate_says(tmp_path, captions, monkeypatch):
     monkeypatch.setattr(youtube, "YOUTUBE_DOMAINS", ("youtube.com",))
 
-    def paused() -> None:
-        raise Paused("2999-01-01T00:00:00Z")
+    def held() -> None:
+        raise Held("2999-01-01T00:00:00Z")
 
-    extras = fetch_extras(tmp_path, captions, ("en", UPLOADED, "/ok"), before_request=paused)
+    extras = fetch_extras(tmp_path, captions, ("en", UPLOADED, "/ok"), before_request=held)
     assert langs(extras.saved) == ["en"] and captions.asked == ["/ok"]
 
 
@@ -464,72 +464,72 @@ def as_ytdlp_reports(error: HTTPError) -> DownloadError:
         return DownloadError(f"ERROR: [youtube:tab] @nobody: {wrapped}", sys.exc_info())
 
 
-def refuse_while(paused: threading.Event) -> Callable[[], None]:
-    """A before_call that raises Paused once the flag is set, as the gate's does."""
+def refuse_while(held: threading.Event) -> Callable[[], None]:
+    """A before_call that raises Held once the flag is set, as the gate's does."""
 
     def before_call() -> None:
-        if paused.is_set():
-            raise Paused("2999-01-01T00:00:00Z")
+        if held.is_set():
+            raise Held("2999-01-01T00:00:00Z")
 
     return before_call
 
 
-def test_a_pause_stops_a_metadata_call_before_its_retry(scripted, monkeypatch):
-    paused = threading.Event()
+def test_a_hold_stops_a_metadata_call_before_its_retry(scripted, monkeypatch):
+    held = threading.Event()
 
     def fail(url: str) -> dict[str, Any]:
         raise DownloadError("ERROR: HTTP Error 503: Service Unavailable")
 
-    async def pause_while_waiting_to_retry(seconds: float) -> None:
-        paused.set()
+    async def hold_while_waiting_to_retry(seconds: float) -> None:
+        held.set()
 
     scripted.answer = fail
-    monkeypatch.setattr(youtube.asyncio, "sleep", pause_while_waiting_to_retry)
+    monkeypatch.setattr(youtube.asyncio, "sleep", hold_while_waiting_to_retry)
     adapter = YouTube(request_interval=0)
-    adapter.before_call = refuse_while(paused)
-    with pytest.raises(Paused):
+    adapter.before_call = refuse_while(held)
+    with pytest.raises(Held):
         asyncio.run(adapter.fetch_video("dQw4w9WgXcQ"))
     assert len(scripted.calls) == 1  # the retry never reached YouTube
 
 
-def test_a_pause_stops_calls_that_were_waiting_for_their_turn(scripted):
-    paused = threading.Event()
+def test_a_hold_stops_calls_that_were_waiting_for_their_turn(scripted):
+    held = threading.Event()
     scripted.answer = lambda url: {"id": url}
     adapter = YouTube(request_interval=0.3)
-    adapter.before_call = refuse_while(paused)
+    adapter.before_call = refuse_while(held)
 
     async def three_calls() -> list[Any]:
         first = asyncio.create_task(adapter.fetch_video("first"))
         await asyncio.sleep(0.05)
         waiting = [asyncio.create_task(adapter.fetch_video(name)) for name in ("second", "third")]
         await asyncio.sleep(0.05)
-        paused.set()
+        held.set()
         return await asyncio.gather(first, *waiting, return_exceptions=True)
 
     first, *waiting = asyncio.run(three_calls())
     assert first["id"].endswith("first")
-    assert all(isinstance(result, Paused) for result in waiting)
+    assert all(isinstance(result, Held) for result in waiting)
     assert len(scripted.calls) == 1
 
 
-def test_a_pause_stops_a_listing_partway(scripted):
-    paused = threading.Event()
+def test_a_hold_stops_a_listing_partway(scripted):
+    held = threading.Event()
     pulled: list[int] = []
 
     def entries():
         for page in range(4):
-            # Each page is a request; a pause begins while the second page is read.
+            # Each page is a request; a hold begins while the second page is read.
             scripted.current.urlopen(f"https://www.youtube.com/youtubei/v1/browse?page={page}")
             for n in range(page * 3, page * 3 + 3):
                 if n == 4:
-                    paused.set()
+                    held.set()
                 pulled.append(n)
                 yield {"id": f"vid{n:08d}", "title": f"Video {n}"}
 
     scripted.answer = lambda url: {"entries": entries()}
     adapter = YouTube(request_interval=0)
-    adapter.before_call = refuse_while(paused)
-    with pytest.raises(Paused):
+    adapter.before_call = refuse_while(held)
+    with pytest.raises(Held):
         asyncio.run(adapter.list_entries("playlist", "PLfixture0000000000000000000000001", None))
     assert pulled == [0, 1, 2, 3, 4, 5]  # the page in hand is read out
     assert [url[-1] for url in scripted.requests] == ["0", "1"]  # the next was never asked for
@@ -569,11 +569,11 @@ def test_a_channel_youtube_has_never_heard_of_is_unavailable_not_a_failure(scrip
     assert len(scripted.calls) == 1  # not retried, as a failure nothing explains would be
 
 
-def test_channel_art_waits_for_a_pause(monkeypatch):
+def test_channel_art_waits_for_a_hold(monkeypatch):
     monkeypatch.setattr(youtube.httpx, "AsyncClient", None)  # never reached
-    paused = threading.Event()
-    paused.set()
+    held = threading.Event()
+    held.set()
     adapter = YouTube(request_interval=0)
-    adapter.before_call = refuse_while(paused)
-    with pytest.raises(Paused):
+    adapter.before_call = refuse_while(held)
+    with pytest.raises(Held):
         asyncio.run(adapter.fetch_image("https://yt3.ggpht.com/avatar=s0"))

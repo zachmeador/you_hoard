@@ -20,8 +20,8 @@ AVAILABILITIES = {
 }
 
 VIDEO_SELECT = """
-SELECT v.*, s.status, s.job_id, s.job_status, s.job_state, s.job_reason, s.job_waiting_on,
-       s.job_waits_until, s.job_error, s.job_attempts,
+SELECT v.*, s.status, s.job_id, s.job_status, s.job_state, s.job_reason, s.job_pause_reason,
+       s.job_waiting_on, s.job_waits_until, s.job_error, s.job_attempts,
        c.youtube_id AS channel_youtube_id, c.name AS channel_name
 FROM videos v
 JOIN video_status s ON s.video_id = v.id

@@ -22,6 +22,7 @@ from app.youtube import QUALITIES, cookie_state
 
 router = APIRouter()
 CHECK_INTERVALS = [1, 3, 6, 12, 24, 72, 168]
+DOWNLOAD_INTERVALS = [3, 10, 30, 60, 120, 240]
 TRASH_DAYS = [0, 7, 30, 90]
 
 
@@ -34,6 +35,7 @@ class SettingsUpdate(BaseModel):
     live_chat: bool | None = None
     sponsorblock: bool | None = None
     max_concurrent_downloads: int | None = Field(None, ge=1, le=8)
+    download_interval_minutes: int | None = Field(None, ge=1, le=1440)
     check_interval_hours: int | None = Field(None, ge=1, le=720)
     trash_days: int | None = Field(None, ge=0, le=365)
 
@@ -49,6 +51,7 @@ async def settings_out(settings: Settings) -> dict:
         "options": {
             "qualities": QUALITIES,
             "check_intervals": CHECK_INTERVALS,
+            "download_intervals": DOWNLOAD_INTERVALS,
             "trash_days": TRASH_DAYS,
             "policies": ["none", "new", "recent", "all"],
             "content_types": ["video", "short", "live"],
@@ -67,9 +70,12 @@ async def update_settings(
     body: SettingsUpdate,
     settings: Settings = Depends(get_settings),
     runner: JobRunner = Depends(get_runner),
+    youtube: YouTubeGate = Depends(get_youtube),
 ):
     values = {key: value for key, value in body.model_dump().items() if value is not None}
     await settings.update(values)
+    if "download_interval_minutes" in values:
+        await youtube.interval_changed()
     runner.wake()
     return await settings_out(settings)
 
@@ -122,7 +128,7 @@ async def system_status(
         "library": library,
         "queue": {state: counts[state] for state in ("queued", "waiting", "running", "failed")},
         "pace": {
-            "download_rest": list(pace.REST["download"]),
+            "download_rest": list(await youtube.rest_range("download")),
             "check_rest": list(pace.REST["check"]),
         },
         "activity": await events.activity(db),

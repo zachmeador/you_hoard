@@ -11,11 +11,11 @@ from app.gate import YouTubeGate
 from app.jobs import STATES, JobRunner, max_attempts
 
 router = APIRouter()
-# "waiting" is a queued job held back by its own wait or by a pause on YouTube; "queued" is one
-# that can run now.
+# "waiting" is a queued job held back by something (see job_state in app/views.sql); "queued" is
+# one that can run now.
 Status = Literal[STATES]
 Kind = Literal["download", "check", "scan", "extras"]
-MAX_PAUSE_HOURS = 24 * 30
+MAX_HOLD_HOURS = 24 * 30
 
 
 def job_out(row: dict[str, Any], runner: JobRunner) -> dict[str, Any]:
@@ -26,6 +26,7 @@ def job_out(row: dict[str, Any], runner: JobRunner) -> dict[str, Any]:
         "status": row["status"],
         "state": row["state"],
         "reason": row["reason"],
+        "pause_reason": row["pause_reason"],
         "origin": row["origin"],
         "waiting_on": row["waiting_on"],
         "waits_until": row["wait_ends"],
@@ -86,21 +87,28 @@ async def list_job_ids(
     return {"ids": await runner.job_ids(status, kind)}
 
 
-class YouTubePause(BaseModel):
-    hours: float = Field(gt=0, le=MAX_PAUSE_HOURS)
+class YouTubeHold(BaseModel):
+    hours: float = Field(gt=0, le=MAX_HOLD_HOURS)
 
 
-@router.post("/pause-youtube")
-async def pause_youtube(body: YouTubePause, youtube: YouTubeGate = Depends(get_youtube)):
-    """Hold all YouTube work for a while, e.g. to give the connection a rest."""
+@router.post("/hold-youtube")
+async def hold_youtube(body: YouTubeHold, youtube: YouTubeGate = Depends(get_youtube)):
+    """Put all YouTube work on hold for a while, e.g. to give the connection a rest."""
     await youtube.hold(body.hours * 3600)
     return {"ok": True}
 
 
-@router.post("/resume-youtube")
-async def resume_youtube(runner: JobRunner = Depends(get_runner)):
-    """End a pause early, e.g. after loading cookies."""
-    await runner.resume_youtube(actor="owner")
+@router.post("/release-youtube")
+async def release_youtube(runner: JobRunner = Depends(get_runner)):
+    """End the hold on YouTube early, e.g. after loading cookies."""
+    await runner.release_youtube(actor="owner")
+    return {"ok": True}
+
+
+@router.post("/release-extras")
+async def release_extras(runner: JobRunner = Depends(get_runner)):
+    """End the hold on subtitles and live chat early. Another refusal holds them for longer."""
+    await runner.release_extras(actor="owner")
     return {"ok": True}
 
 

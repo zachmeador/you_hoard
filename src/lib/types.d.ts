@@ -195,6 +195,8 @@ export interface ResolvedVideo {
   live_status: string | null
   view_count: number | null
   existing: { video_id: number; status: VideoStatus } | null
+  /** When YouTube work is on hold, when it ends; the details then come with the download. */
+  held_until: string | null
 }
 
 export interface ChatMessage {
@@ -352,8 +354,6 @@ export type JobStateName = JobStatus | 'waiting'
 
 /** Why a job is in its current status. */
 export type Reason =
-  | 'asked'
-  | 'subscription_off'
   | 'retry'
   | 'premiere'
   | 'refused'
@@ -362,16 +362,21 @@ export type Reason =
   | 'declined'
   | 'error'
 
-/** What a waiting job waits on: the pause on YouTube work, or the job's own reason. */
-export type WaitingOn = 'youtube' | Reason
+/** What a waiting job waits for. */
+export type WaitingOn = 'youtube' | 'extras' | 'downloads' | 'retry' | 'premiere'
 
-/** What started a pause on YouTube work. */
-export type PauseCause = 'asked' | 'refused' | 'extras' | 'failures'
+/** Why the owner's pause or a switched-off subscription paused a job. */
+export type PauseReason = 'asked' | 'subscription_off'
+
+/** What started a hold on YouTube work. */
+export type HoldCause = 'asked' | 'refused' | 'failures'
 
 /** A video's download job while it is queued, paused or running. */
 export interface JobState {
   state: JobStateName
   reason: Reason | null
+  /** Set only while `state` is `paused`. */
+  pause_reason: PauseReason | null
   /** Set only while `state` is `waiting`. */
   waiting_on: WaitingOn | null
   /** Set only while `state` is `waiting`. */
@@ -396,6 +401,8 @@ export interface Job {
   status: JobStatus
   state: JobStateName
   reason: Reason | null
+  /** Set only while `state` is `paused`. */
+  pause_reason: PauseReason | null
   /** Who asked for it: the owner by hand, a subscription's download policy, or a due check. */
   origin: 'user' | 'policy' | 'schedule'
   /** Set only while `state` is `waiting`. */
@@ -425,14 +432,20 @@ export interface JobList {
   items: Job[]
   total: number
   counts: JobCounts
-  /** Set while YouTube work is paused. */
-  youtube_paused_until: string | null
-  /** What started the pause; null unless paused. */
-  youtube_pause_cause: PauseCause | null
-  /** The words behind the pause: what YouTube said, or why downloads stopped; null for a pause on request. */
-  youtube_pause_reason: string | null
+  /** Set while YouTube work is on hold. */
+  youtube_held_until: string | null
+  /** What started the hold; null unless on hold. */
+  youtube_hold_cause: HoldCause | null
+  /** The words behind the hold: what YouTube said, or why downloads stopped; null for a hold on request. */
+  youtube_hold_reason: string | null
   /** Refusals in a row, until a video comes through. */
   youtube_refusals: number
+  /** Set while subtitles and live chat are on hold. */
+  extras_held_until: string | null
+  /** What YouTube said when it refused a subtitle or live chat. */
+  extras_hold_reason: string | null
+  /** Subtitle and live chat refusals in a row, until one is fetched. */
+  extras_refusals: number
   /** When the next download may start, while downloads rest between one another. */
   download_rest_until: string | null
 }
@@ -461,7 +474,7 @@ export interface ActivityEvent {
   video: { id: number; title: string | null } | null
   /** The title is null once the subscription's row is gone. */
   subscription: { id: number; title: string | null } | null
-  reason: Reason | null
+  reason: Reason | PauseReason | null
   detail: string | null
 }
 
@@ -489,6 +502,7 @@ export interface Language {
 export interface SettingsOptions {
   qualities: string[]
   check_intervals: number[]
+  download_intervals: number[]
   trash_days: number[]
   policies: DownloadPolicy[]
   content_types: VideoType[]
@@ -500,6 +514,8 @@ export interface Settings {
   subtitle_languages: string[]
   download_comments: boolean
   max_concurrent_downloads: number
+  /** Minutes between downloads, on average. */
+  download_interval_minutes: number
   check_interval_hours: number
   audio_languages: string[]
   auto_captions: boolean
@@ -540,9 +556,12 @@ export interface SystemInfo {
     last_download_at: string | null
     last_refusal_at: string | null
   }
-  youtube_paused_until: string | null
-  youtube_pause_cause: PauseCause | null
-  youtube_pause_reason: string | null
+  youtube_held_until: string | null
+  youtube_hold_cause: HoldCause | null
+  youtube_hold_reason: string | null
   youtube_refusals: number
+  extras_held_until: string | null
+  extras_hold_reason: string | null
+  extras_refusals: number
   download_rest_until: string | null
 }

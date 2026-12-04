@@ -30,6 +30,8 @@ from app.settings import Settings
 from app.tracks import AUTO, TRANSLATED, UPLOADED
 from app.youtube import (
     QUALITIES,
+    Blocked,
+    Held,
     Inaccessible,
     NotReady,
     Unavailable,
@@ -51,6 +53,9 @@ STATUSES = ("archived", "downloading", "queued", "failed", "deleted", "missing")
 SUBTITLE_SOURCES = (UPLOADED, AUTO, TRANSLATED)
 # A resolved video's metadata is reused when it is added soon after, so YouTube is asked once.
 RESOLVED_TTL = 600
+# What a lookup raises while YouTube work is on hold: the hold, or the refusal that starts one.
+# A video is still previewed and queued then, without its details; the download fills them in.
+ON_HOLD = (Held, Blocked)
 
 
 class VideoOptions(BaseModel):
@@ -92,7 +97,8 @@ def resolved_cache(request: Request) -> dict[str, tuple[float, dict[str, Any] | 
 async def fetch_info(
     youtube: YouTubeGate, youtube_id: str, cache: dict[str, tuple[float, dict[str, Any] | None]]
 ) -> dict[str, Any] | None:
-    """YouTube's metadata for a video, or None for one that has not aired yet."""
+    """YouTube's metadata for a video, or None for one that has not aired yet. Raises one of
+    ON_HOLD while YouTube work is on hold."""
     cached = cache.pop(youtube_id, None)
     if cached and time.monotonic() - cached[0] < RESOLVED_TTL:
         return cached[1]
@@ -102,6 +108,8 @@ async def fetch_info(
         return None
     except (Unavailable, Inaccessible) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+    except Blocked:
+        raise
     except YouTubeError as error:
         raise HTTPException(status_code=502, detail=f"YouTube: {error}") from error
 
@@ -297,9 +305,23 @@ async def resolve_video(
             "live_status": None,
             "view_count": video["view_count"],
             "existing": {"video_id": video["id"], "status": video["status"]},
+            "held_until": None,
         }
     cache = resolved_cache(request)
-    info = await fetch_info(youtube, youtube_id, cache)
+    try:
+        info = await fetch_info(youtube, youtube_id, cache)
+    except ON_HOLD:
+        return {
+            "youtube_id": youtube_id,
+            "title": None,
+            "channel_name": None,
+            "duration": None,
+            "published_at": None,
+            "live_status": None,
+            "view_count": None,
+            "existing": None,
+            "held_until": youtube.hold_ends,
+        }
     cache[youtube_id] = (time.monotonic(), info)
     info = info or {}
     return {
@@ -311,6 +333,7 @@ async def resolve_video(
         "live_status": info.get("live_status") if info else "is_upcoming",
         "view_count": info.get("view_count"),
         "existing": None,
+        "held_until": None,
     }
 
 
@@ -329,7 +352,12 @@ async def add_video(
         raise HTTPException(
             status_code=409, detail=f"Already {state} in your library: {existing['title']}"
         )
-    info = None if existing else await fetch_info(youtube, youtube_id, resolved_cache(request))
+    info = None
+    if not existing:
+        try:
+            info = await fetch_info(youtube, youtube_id, resolved_cache(request))
+        except ON_HOLD:
+            pass
     options = body.model_dump(exclude={"url"}, exclude_none=True)
     async with db.transaction() as conn:
         if existing:

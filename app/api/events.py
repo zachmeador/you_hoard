@@ -1,4 +1,4 @@
-"""What happened: the record of job moves, YouTube pauses and other changes."""
+"""What happened: the record of job moves, YouTube holds and other changes."""
 
 from typing import Literal
 

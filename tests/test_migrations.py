@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sqlite3
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -10,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from app import youtube
 from app.config import config
-from app.db import MIGRATIONS, Database
+from app.db import MIGRATIONS, Database, parse_time, utcnow
 from main import create_app
 from tests.fake_youtube import FakeYouTube
 
@@ -61,8 +62,8 @@ def test_a_version_one_database_gains_the_new_columns_and_keeps_its_rows(tmp_pat
         status = conn.execute("SELECT * FROM video_status").fetchone()
         assert status["status"] == "archived"
         assert status["job_waits_until"] is None and status["job_attempts"] is None
-        pause = conn.execute("SELECT * FROM youtube_pause").fetchall()
-        assert [tuple(row) for row in pause] == [(1, None, 0, None, None, "{}", "{}")]
+        hold = conn.execute("SELECT * FROM youtube_hold").fetchall()
+        assert [tuple(row) for row in hold] == [(1, None, 0, None, None, "{}", "{}", None, 0, None)]
 
 
 def pause_after_upgrading(path: Path, error: str | None, run_after: str, status: str = "queued"):
@@ -79,7 +80,7 @@ def pause_after_upgrading(path: Path, error: str | None, run_after: str, status:
         conn.execute("PRAGMA user_version = 3")
     asyncio.run(Database(path).migrate())
     with sqlite3.connect(path) as conn:
-        return conn.execute("SELECT paused_until, refusals, reason FROM youtube_pause").fetchone()
+        return conn.execute("SELECT held_until, refusals, reason FROM youtube_hold").fetchone()
 
 
 def test_a_pause_running_during_the_upgrade_carries_over(tmp_path: Path):
@@ -155,7 +156,7 @@ def stalled(path: Path) -> dict[str, int]:
         deleted = json.dumps({"subscription_id": 99, "quality": "720p"})
         done = "2026-10-01T00:00:{:02d}Z".format
         jobs = {
-            # Paused before reasons existed: one from a policy, one the owner asked for.
+            # Held before reasons existed: one from a policy, one the owner asked for.
             "paused by policy": old_job(conn, "download", "paused", 1, options=policy),
             "paused by hand": old_job(conn, "download", "paused", 2, options=policy, priority=5),
             # Held by the pause: the one YouTube refused, one with nothing recorded, and a check.
@@ -191,7 +192,7 @@ def stalled(path: Path) -> dict[str, int]:
             # A download whose subscription is gone, and a plain one.
             "orphan": old_job(conn, "download", "queued", 7, options=deleted),
             "plain": old_job(conn, "download", "queued", 8),
-            # Paused while the pause lasted, which copied it onto them, and paused in a backoff.
+            # Held while the pause lasted, which copied it onto them, and paused in a backoff.
             "paused in the pause": old_job(
                 conn, "download", "paused", 16, options=policy, error=BOT_CHECK, run_after=PAUSE
             ),
@@ -263,10 +264,10 @@ def test_a_database_stalled_behind_a_pause_carries_across(upgraded):
     assert conn.execute("PRAGMA user_version").fetchone()[0] == len(list(MIGRATIONS.glob("*.sql")))
     assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
-    pause = conn.execute("SELECT paused_until, refusals, reason FROM youtube_pause").fetchone()
-    assert tuple(pause) == (PAUSE, 2, BOT_CHECK)  # the pause itself is untouched
-    assert column(conn, "SELECT cause FROM youtube_pause") == ["refused"]
-    assert tuple(conn.execute("SELECT failures, rests FROM youtube_pause").fetchone()) == (
+    hold = conn.execute("SELECT held_until, refusals, reason FROM youtube_hold").fetchone()
+    assert tuple(hold) == (PAUSE, 2, BOT_CHECK)  # the hold itself is untouched
+    assert column(conn, "SELECT cause FROM youtube_hold") == ["refused"]
+    assert tuple(conn.execute("SELECT failures, rests FROM youtube_hold").fetchone()) == (
         "{}",
         "{}",
     )
@@ -283,7 +284,7 @@ def test_a_database_stalled_behind_a_pause_carries_across(upgraded):
             job["run_after"],
         )
 
-    # Paused jobs keep their status and stay without a reason: nothing recorded one.
+    # Paused jobs keep their status and have no pause reason: nothing recorded one.
     assert traits("paused by policy") == ("paused", "policy", None, 1, None)
     assert traits("paused by hand") == ("paused", "user", None, 1, None)
     # The pause copied onto queued jobs is gone, and so is what it said; a wait of the job's own
@@ -308,13 +309,16 @@ def test_a_database_stalled_behind_a_pause_carries_across(upgraded):
     refused = {row["id"] for row in conn.execute("SELECT id FROM jobs WHERE refusals > 0")}
     assert refused == {upgraded.ids["refused"], upgraded.ids["paused in the pause"]}
     assert upgraded.job("refused")["priority"] == 0
-    assert (traits("paused in the pause")) == ("paused", "policy", None, 1, None)
-    assert traits("paused in a backoff") == ("paused", "user", None, None, "2999-07-01T00:00:00Z")
-    # A paused job remembers what it was waiting for, so that resuming doesn't forget it.
-    assert [
-        upgraded.job(name)["resume_reason"]
-        for name in ("paused in the pause", "paused in a backoff", "paused by policy", "refused")
-    ] == ["refused", "retry", None, None]
+    # A paused job keeps what it was waiting for as its reason, so that resuming doesn't forget it.
+    assert (traits("paused in the pause")) == ("paused", "policy", "refused", 1, None)
+    assert traits("paused in a backoff") == (
+        "paused",
+        "user",
+        "retry",
+        None,
+        "2999-07-01T00:00:00Z",
+    )
+    assert column(conn, "SELECT pause_reason FROM jobs WHERE status = 'paused'") == [None] * 4
     # Why finished jobs failed. Refusals are errors to retry, never gone, even when a message
     # also says "video unavailable".
     failed = ("bot check", "captcha", "private", "age gate", "broken", "stopped scan")
@@ -440,7 +444,7 @@ def test_a_fresh_database_and_an_upgraded_one_have_the_same_shape(tmp_path: Path
     asyncio.run(Database(fresh).migrate())
 
     def shape(conn):
-        tables = ("jobs", "events", "videos", "subscriptions", "youtube_pause")
+        tables = ("jobs", "events", "videos", "subscriptions", "youtube_hold")
         return {
             table: [tuple(row[1:3]) for row in conn.execute(f"PRAGMA table_info({table})")]
             for table in tables
@@ -486,7 +490,7 @@ def test_the_app_starts_on_a_stalled_database_and_says_what_waits_and_why(
             return job["state"], job["waiting_on"], job["waits_until"], job["reason"]
 
         # The saved pause still holds, and every job it holds says so without a copy of it.
-        assert listing["youtube_paused_until"] == PAUSE and listing["youtube_refusals"] == 2
+        assert listing["youtube_held_until"] == PAUSE and listing["youtube_refusals"] == 2
         assert state("refused") == ("waiting", "youtube", PAUSE, "refused")
         assert state("held") == ("waiting", "youtube", PAUSE, None)
         assert state("retry")[:3] == ("waiting", "retry", "2999-06-01T00:00:00Z")
@@ -634,3 +638,171 @@ def test_videos_that_lost_subtitles_to_a_refusal_get_an_extras_job_each(tmp_path
         ]
         assert events[0]["subscription_id"] == 1 and "origin policy" in events[0]["detail"]
         assert kept < first["id"]
+
+
+def version_seven(path: Path) -> sqlite3.Connection:
+    """A database as the last release left it, before holds."""
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    for name in sorted(MIGRATIONS.glob("00[1-7]_*.sql")):
+        conn.executescript(name.read_text())
+    conn.execute("PRAGMA user_version = 7")
+    for number in range(1, 8):
+        conn.execute(
+            "INSERT INTO videos (youtube_id, title, media_path) VALUES (?, 'x', ?)",
+            (f"video{number:06d}", f"old/{number}.mp4"),
+        )
+    return conn
+
+
+def seven_job(conn, video: int, kind: str = "download", status: str = "queued", **fields) -> int:
+    columns = {"kind": kind, "video_id": video, "status": status, "origin": "user", **fields}
+    cursor = conn.execute(
+        f"INSERT INTO jobs ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
+        tuple(columns.values()),
+    )
+    return cursor.lastrowid
+
+
+def test_a_running_extras_pause_becomes_a_subtitle_hold_when_the_holds_arrive(tmp_path: Path):
+    path = tmp_path / "seven.db"
+    conn = version_seven(path)
+    conn.execute(
+        "UPDATE youtube_pause SET paused_until = ?, cause = 'extras', reason = ?, refusals = 0",
+        (FAR_OFF, "HTTP Error 429"),
+    )
+    conn.commit()
+    conn.close()
+    asyncio.run(Database(path).migrate())
+    with sqlite3.connect(path) as conn:
+        conn.row_factory = sqlite3.Row
+        hold = dict(conn.execute("SELECT * FROM youtube_hold").fetchone())
+    assert (hold["held_until"], hold["cause"], hold["reason"]) == (None, None, None)
+    assert (hold["extras_refusals"], hold["extras_reason"]) == (1, "HTTP Error 429")
+    tomorrow = parse_time(hold["extras_held_until"]) - utcnow()
+    assert timedelta(hours=23) < tomorrow <= timedelta(days=1, minutes=1)
+
+
+def test_an_extras_pause_that_has_ended_is_just_cleared(tmp_path: Path):
+    path = tmp_path / "seven.db"
+    conn = version_seven(path)
+    conn.execute(
+        "UPDATE youtube_pause SET paused_until = ?, cause = 'extras', reason = 'x'", (PAST,)
+    )
+    conn.commit()
+    conn.close()
+    asyncio.run(Database(path).migrate())
+    with sqlite3.connect(path) as conn:
+        row = conn.execute(
+            "SELECT held_until, cause, reason, extras_held_until, extras_refusals, extras_reason "
+            "FROM youtube_hold"
+        ).fetchone()
+    assert tuple(row) == (None, None, None, None, 0, None)
+
+
+@pytest.mark.parametrize("cause", ["asked", "refused", "failures"])
+def test_every_other_hold_carries_over(tmp_path: Path, cause):
+    path = tmp_path / "seven.db"
+    conn = version_seven(path)
+    conn.execute(
+        "UPDATE youtube_pause SET paused_until = ?, cause = ?, reason = 'why', refusals = 3, "
+        'failures = \'{"download": ["a"]}\', rests = \'{"check": "2999-01-01T00:00:00Z"}\'',
+        (FAR_OFF, cause),
+    )
+    conn.commit()
+    conn.close()
+    asyncio.run(Database(path).migrate())
+    with sqlite3.connect(path) as conn:
+        row = conn.execute(
+            "SELECT held_until, cause, reason, refusals, failures, rests, extras_held_until, "
+            "extras_refusals, extras_reason FROM youtube_hold"
+        ).fetchone()
+    assert tuple(row) == (
+        FAR_OFF,
+        cause,
+        "why",
+        3,
+        '{"download": ["a"]}',
+        '{"check": "2999-01-01T00:00:00Z"}',
+        None,
+        0,
+        None,
+    )
+
+
+def test_pausing_moves_to_its_own_column_and_a_refused_extras_job_loses_its_day(tmp_path: Path):
+    path = tmp_path / "seven.db"
+    conn = version_seven(path)
+    asked = seven_job(conn, 1, status="paused", reason="asked", resume_reason="retry")
+    policy = seven_job(conn, 2, status="paused", reason="subscription_off", resume_reason=None)
+    queued = seven_job(conn, 3, reason="retry", run_after=FAR_OFF)
+    refused = seven_job(conn, 4, "extras", reason="refused", run_after=FAR_OFF, refusals=1)
+    retrying = seven_job(conn, 5, "extras", reason="retry", run_after=FAR_OFF)
+    done = seven_job(conn, 6, status="completed", reason=None)
+    paused_extras = seven_job(
+        conn, 7, "extras", "paused", reason="asked", resume_reason="refused", run_after=FAR_OFF
+    )
+    for event in ("youtube.paused", "youtube.resumed", "youtube.refused", "youtube.extras_refused"):
+        conn.execute(
+            "INSERT INTO events (event, actor, detail) VALUES (?, 'app', 'then')", (event,)
+        )
+    conn.commit()
+    conn.close()
+
+    asyncio.run(Database(path).migrate())
+
+    with sqlite3.connect(path) as conn:
+        conn.row_factory = sqlite3.Row
+        assert "resume_reason" not in [row[1] for row in conn.execute("PRAGMA table_info(jobs)")]
+        by_id = {row["id"]: row for row in conn.execute("SELECT * FROM jobs")}
+        shown = {
+            name: (by_id[job]["status"], by_id[job]["reason"], by_id[job]["pause_reason"])
+            for name, job in {
+                "asked": asked,
+                "policy": policy,
+                "queued": queued,
+                "refused": refused,
+                "retrying": retrying,
+                "done": done,
+                "paused extras": paused_extras,
+            }.items()
+        }
+        assert shown == {
+            "asked": ("paused", "retry", "asked"),
+            "policy": ("paused", None, "subscription_off"),
+            "queued": ("queued", "retry", None),
+            "refused": ("queued", "refused", None),
+            "retrying": ("queued", "retry", None),
+            "done": ("completed", None, None),
+            "paused extras": ("paused", "refused", "asked"),
+        }
+        runs = {
+            name: by_id[job]["run_after"]
+            for name, job in (
+                ("queued", queued),
+                ("refused", refused),
+                ("retrying", retrying),
+                ("paused extras", paused_extras),
+            )
+        }
+        assert runs == {
+            "queued": FAR_OFF,  # a download's own retry is its own
+            "refused": None,  # the shared hold replaces its day
+            "retrying": FAR_OFF,  # a failed extras job keeps its retry
+            "paused extras": FAR_OFF,  # only queued jobs are cleared
+        }
+        assert by_id[refused]["refusals"] == 1
+        names = column(conn, "SELECT event FROM events ORDER BY id")
+        assert [n for n in names if n.startswith("youtube.")] == [
+            "youtube.held",
+            "youtube.released",
+            "youtube.refused",
+            "youtube.extras_refused",  # what it recorded then stays
+        ]
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        views = column(conn, "SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY name")
+        assert views == ["entry_selection", "job_state", "video_status"]
+        states = {row["id"]: row for row in conn.execute("SELECT * FROM job_state")}
+        assert states[refused]["state"] == "queued"
+        assert states[paused_extras]["state"] == "paused"

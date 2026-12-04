@@ -155,15 +155,24 @@ class Cancelled(YouTubeError):
     pass
 
 
-class Paused(Exception):
-    """YouTube work is waiting, after a refusal or because the owner asked.
+class Held(Exception):
+    """YouTube work is on hold, after a refusal or because the owner asked.
 
     Not a YouTubeError, so the API's handlers for those don't turn it into a 502.
     """
 
+    held = "YouTube is"
+
     def __init__(self, until: str) -> None:
-        super().__init__(f"YouTube is paused until {until}")
+        super().__init__(f"{self.held} on hold until {until}")
         self.until = until
+
+
+class ExtrasHeld(Held):
+    """A subtitle or live chat request turned away because subtitles are on hold. Everything
+    else about YouTube is open."""
+
+    held = "Subtitles are"
 
 
 class Stopped(DownloadCancelled):
@@ -171,9 +180,9 @@ class Stopped(DownloadCancelled):
     DownloadCancelled through wherever it catches errors, so nothing swallows it."""
 
 
-class StoppedByPause(Stopped):
+class StoppedByHold(Stopped):
     def __init__(self, until: str) -> None:
-        super().__init__(f"YouTube is paused until {until}")
+        super().__init__(f"YouTube is on hold until {until}")
         self.until = until
 
 
@@ -431,6 +440,8 @@ class Extras:
     # The planned tracks that weren't saved, translations included, and whether the chat wasn't.
     missing: list[Track] = field(default_factory=list)
     chat_missing: bool = False
+    # Whether the live chat was saved.
+    chat: bool = False
 
     @property
     def incomplete(self) -> bool:
@@ -441,7 +452,7 @@ ProgressCallback = Callable[[dict[str, Any]], None]
 
 
 class Call:
-    """One adapter call. Each request it sends YouTube asks the gate first, so a pause stops the
+    """One adapter call. Each request it sends YouTube asks the gate first, so a hold stops the
     call at its next request, mid-download included. Once YouTube refuses a request, the call
     sends it no more."""
 
@@ -465,8 +476,8 @@ class Call:
             raise StoppedByRefusal(self.refusal)
         try:
             self._before_request()
-        except Paused as paused:
-            raise StoppedByPause(paused.until) from paused
+        except Held as held:
+            raise StoppedByHold(held.until) from held
         try:
             return urlopen(request)
         except HTTPError as error:
@@ -494,8 +505,11 @@ class YouTube:
         self._lock = asyncio.Lock()
         self._last_start = 0.0
         # Runs before each call starts and before each request it sends YouTube, on whatever thread
-        # is asking. The gate sets it to raise Paused while YouTube work is paused.
+        # is asking. The gate sets it to raise Held while YouTube work is on hold.
         self.before_call: Callable[[], None] = lambda: None
+        # Whether subtitles and live chat are on hold, so a download leaves them to its extras job.
+        # The gate sets it.
+        self.extras_held: Callable[[], bool] = lambda: False
 
     def options(self, **extra: Any) -> dict[str, Any]:
         runtime = {"path": config.YTDLP_JS_RUNTIME_PATH} if config.YTDLP_JS_RUNTIME_PATH else {}
@@ -518,7 +532,7 @@ class YouTube:
         return options
 
     async def _turn(self) -> None:
-        """Wait until a call may start, spaced from the last one's start. A pause that began while
+        """Wait until a call may start, spaced from the last one's start. A hold that began while
         it waited stops it here."""
         async with self._lock:
             delay = self.request_interval - (time.monotonic() - self._last_start)
@@ -535,8 +549,8 @@ class YouTube:
             call = Call(self.before_call)
             try:
                 return await asyncio.to_thread(work, call)
-            except StoppedByPause as error:
-                raise Paused(error.until) from error
+            except StoppedByHold as error:
+                raise Held(error.until) from error
             except StoppedByRefusal as error:
                 raise Blocked(str(error)) from error
             except DownloadCancelled as error:
@@ -666,9 +680,11 @@ class YouTube:
         The video and its audio tracks come first and can fail the download. Subtitles, live chat
         and SponsorBlock segments follow on a best-effort basis, so a failure there costs only
         the extra. The info's `_youhoard.subtitles` lists the tracks that were saved,
-        `_youhoard.refused` says what YouTube answered if it refused one that matters, and
+        `_youhoard.refused` says what YouTube answered if it refused one that matters,
+        `_youhoard.chat_saved` is set when the live chat was saved, and
         `_youhoard.extras_missing` is set when any planned track or the chat wasn't saved, for
-        whatever reason, so that a later job can fetch it.
+        whatever reason, so that a later job can fetch it. While subtitles are on hold none are
+        asked for, and all are noted missing.
         """
 
         def check_cancelled() -> None:
@@ -741,10 +757,15 @@ class YouTube:
             extras = Extras()
             if tracks or chat:
                 progress({"status": "processing"})
-                extras = self._extras(call, pristine, request, tracks, chat, check_cancelled)
+                if self.extras_held():
+                    extras = Extras(missing=tracks, chat_missing=chat)
+                else:
+                    extras = self._extras(call, pristine, request, tracks, chat, check_cancelled)
             info["_youhoard"] = {"subtitles": [track.as_dict() for track in extras.saved]}
             if extras.refused:
                 info["_youhoard"]["refused"] = extras.refused
+            if extras.chat:
+                info["_youhoard"]["chat_saved"] = True
             if extras.incomplete:
                 info["_youhoard"]["extras_missing"] = True
             if request.sponsorblock:
@@ -815,7 +836,7 @@ class YouTube:
         as a refusal: YouTube limits those heavily on their own, so losing one says little about
         the connection.
 
-        Once YouTube refuses a track, the rest aren't asked for. A pause stops the download, which
+        Once YouTube refuses a track, the rest aren't asked for. A hold stops the download, which
         picks up later from the media already in its folder."""
         log = ExtrasLogger()
         languages = [re.escape(track.lang) for track in tracks]
@@ -855,7 +876,13 @@ class YouTube:
         lost = {track.source for track in missing} - {TRANSLATED}
         chat_missing = chat and not (request.workdir / "media.live_chat.json").is_file()
         refusal = call.refusal or log.refusal
-        return Extras(saved, refusal if lost or chat_missing else None, missing, chat_missing)
+        return Extras(
+            saved,
+            refusal if lost or chat_missing else None,
+            missing,
+            chat_missing,
+            chat=chat and not chat_missing,
+        )
 
     def _segments(self, call: Call, raw: dict[str, Any]) -> list[dict[str, Any]] | None:
         """SponsorBlock segments for the video, or None if the lookup failed."""

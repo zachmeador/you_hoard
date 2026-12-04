@@ -1,15 +1,14 @@
-/** @import { Entry, Job, JobState, PauseCause, Reason, SkipReason } from './types' */
+/** @import { Entry, Job, JobState, HoldCause, PauseReason, Reason, SkipReason } from './types' */
 import { bytes, int, parseTime, POLICIES } from './format.js'
 
-/** What each way of pausing YouTube work is called. @type {Record<PauseCause, string>} */
-export const PAUSE_TITLES = {
-  asked: 'YouTube work is paused',
+/** What each way of putting YouTube work on hold is called. @type {Record<HoldCause, string>} */
+export const HOLD_TITLES = {
+  asked: 'YouTube work is on hold',
   refused: 'YouTube refused a request',
-  extras: 'YouTube refused a subtitle or live chat',
   failures: 'Calls to YouTube keep failing'
 }
 
-/** What a paused job's reason says. @type {Partial<Record<Reason, string>>} */
+/** What a paused job's pause reason says. @type {Record<PauseReason, string>} */
 const PAUSED = {
   asked: 'You paused it',
   subscription_off: 'Its subscription is off'
@@ -46,7 +45,7 @@ const NOT_READY = {
 }
 
 /** @param {number} n */
-const times = (n) => (n === 1 ? 'once' : n === 2 ? 'twice' : `${n} times`)
+export const times = (n) => (n === 1 ? 'once' : n === 2 ? 'twice' : `${n} times`)
 
 /**
  * How many times YouTube has refused a job.
@@ -61,9 +60,11 @@ export const refusalCount = (refusals) => `Refused ${times(refusals)}`
 export function waitingWhy(job) {
   switch (job.waiting_on) {
     case 'youtube':
-      return job.refusals ? `YouTube work paused · refused ${times(job.refusals)}` : 'YouTube work paused'
-    case 'refused':
-      return refusalCount(job.refusals || 1)
+      return job.refusals ? `YouTube on hold · refused ${times(job.refusals)}` : 'YouTube on hold'
+    case 'extras':
+      return 'Subtitles on hold'
+    case 'downloads':
+      return 'After the downloads'
     case 'retry':
       return `Attempt ${job.attempts + 1} of ${job.max_attempts}${job.error ? ` after ${refusalWords(job.error)}` : ''}`
     case 'premiere':
@@ -75,10 +76,10 @@ export function waitingWhy(job) {
 
 /**
  * Why a paused job is paused. Never empty.
- * @param {Pick<JobState, 'reason'>} job
+ * @param {Pick<JobState, 'pause_reason'>} job
  */
 export function pausedWhy(job) {
-  return (job.reason && PAUSED[job.reason]) || 'Paused before YouHoard recorded why'
+  return (job.pause_reason && PAUSED[job.pause_reason]) || 'Paused before YouHoard recorded why'
 }
 
 /**

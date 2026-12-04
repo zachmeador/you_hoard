@@ -20,7 +20,8 @@ from app.youtube import YouTube
 
 
 async def rescan(args: argparse.Namespace, db: Database) -> int:
-    runner = JobRunner(db, YouTubeGate(YouTube(), db), Settings(db))
+    settings = Settings(db)
+    runner = JobRunner(db, YouTubeGate(YouTube(), db, settings), settings)
     job = {"id": 0, "options": dumps({"force": args.force})}
     try:
         result = await run_scan(runner, job, threading.Event())

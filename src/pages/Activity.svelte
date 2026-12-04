@@ -73,14 +73,16 @@
 
   /**
    * What an event is about: its video, else its subscription, else a library rescan. One whose row
-   * is gone says so and has no link.
+   * is gone says so and has no link. A video's extras job says it is about the subtitles, as the
+   * queue does, so it isn't mistaken for the download.
    * @param {ActivityEvent} event
    * @returns {{ title: string, link: string | null } | null}
    */
   function itemOf(event) {
     if (event.video) {
       const { id, title } = event.video
-      return title ? { title, link: href(`/video/${id}`) } : { title: 'Removed video', link: null }
+      if (!title) return { title: 'Removed video', link: null }
+      return { title: event.job_kind === 'extras' ? `Subtitles for ${title}` : title, link: href(`/video/${id}`) }
     }
     if (event.subscription) {
       const { id, title } = event.subscription

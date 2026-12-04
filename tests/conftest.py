@@ -75,6 +75,7 @@ def anonymous(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Archi
     monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
     monkeypatch.setattr(config, "MEDIA_DIR", tmp_path / "media")
     monkeypatch.setattr(pace, "REST", dict.fromkeys(pace.REST, (0.0, 0.0)))
+    monkeypatch.setattr(pace, "DOWNLOAD_REST_SPREAD", (0.0, 0.0))
     youtube = FakeYouTube()
     with TestClient(create_app(youtube=youtube)) as client:
         try:

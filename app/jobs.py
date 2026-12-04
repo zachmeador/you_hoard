@@ -39,9 +39,9 @@ from app.settings import Settings
 from app.youtube import (
     Blocked,
     Cancelled,
+    Held,
     Inaccessible,
     NotReady,
-    Paused,
     Unavailable,
     YouTubeError,
     is_generic,
@@ -55,7 +55,7 @@ TRASH_PURGE_SECONDS = 3600
 STATES = ("queued", "waiting", "paused", "running", "completed", "failed", "cancelled")
 ACTIVE = ("queued", "paused", "running")
 FINISHED = ("completed", "failed", "cancelled")
-# Jobs that talk to YouTube, and so wait out a bot check. job_state applies the same rule.
+# Jobs that talk to YouTube, and so wait out a hold on it. job_state applies the same rule.
 YOUTUBE_KINDS = ("download", "check", "extras")
 # The moves a job's status can make, and nothing else.
 MOVES = {
@@ -69,12 +69,6 @@ MOVES = {
 # What runs next: extras jobs after everything else, then jobs YouTube hasn't refused first, then
 # the more urgent, then the older. The queries that use it name job_state `j`.
 QUEUE_ORDER = "j.kind = 'extras', j.refusals, j.priority DESC, j.id"
-# An extras job starts only while no download is running or ready to. It asks for what YouTube
-# refuses first, and the pause a refusal starts would stop or hold up the download.
-DOWNLOADS_IDLE = (
-    "NOT EXISTS (SELECT 1 FROM job_state d WHERE d.kind = 'download' "
-    "AND d.status IN ('queued', 'running') AND d.state IN ('queued', 'running'))"
-)
 # Events logged as warnings: the job didn't get what it asked for.
 WARNINGS = ("job.refused", "job.retrying", "job.failed")
 
@@ -91,11 +85,8 @@ class Priority(IntEnum):
 
 
 class Reason(StrEnum):
-    """Why a job is in its current status."""
+    """Why a job is queued, waiting or failed. Pausing and resuming leave it alone."""
 
-    # Paused
-    ASKED = "asked"
-    SUBSCRIPTION_OFF = "subscription_off"
     # Queued
     RETRY = "retry"
     PREMIERE = "premiere"
@@ -105,6 +96,13 @@ class Reason(StrEnum):
     NEEDS_ACCOUNT = "needs_account"
     DECLINED = "declined"
     ERROR = "error"
+
+
+class PauseReason(StrEnum):
+    """Why a job is paused: the owner paused it, or its subscription was switched off."""
+
+    ASKED = "asked"
+    SUBSCRIPTION_OFF = "subscription_off"
 
 
 class Declined(Exception):
@@ -233,7 +231,7 @@ def job_filter(states: Iterable[str] | None, kind: str | None) -> tuple[str, lis
 
 def next_check(previous: str | None, hours: int) -> str:
     """The first time on a subscription's own schedule after now, with some jitter. Counting on
-    from its last time, not from now, keeps checks as spread out as they were: after a long pause
+    from its last time, not from now, keeps checks as spread out as they were: after a long hold
     they would otherwise all fall due together and stay that way."""
     moment, current = parse_time(previous) or utcnow(), utcnow()
     while moment <= current:
@@ -387,7 +385,9 @@ class JobRunner:
 
     async def pause(self, job_id: int, *, actor: Actor) -> None:
         async with self.db.transaction() as conn:
-            await self._move(conn, job_id, "paused", "job.paused", actor=actor, reason=Reason.ASKED)
+            await self._move(
+                conn, job_id, "paused", "job.paused", actor=actor, pause_reason=PauseReason.ASKED
+            )
 
     async def resume(self, job_id: int, *, actor: Actor) -> None:
         async with self.db.transaction() as conn:
@@ -405,13 +405,21 @@ class JobRunner:
 
     async def run_now(self, job_id: int, *, actor: Actor) -> None:
         """Make a queued job the next to run: it skips its own wait and goes to the front. It
-        keeps its attempts and its error."""
+        keeps its attempts and its error. A job that waits on a hold on YouTube or on subtitles, or
+        on the downloads ahead of it, can't skip that."""
         async with self.db.transaction() as conn:
-            job = await load_job(conn, job_id)
+            job = await fetch_one(conn, "SELECT * FROM job_state WHERE id = ?", (job_id,))
+            if job is None:
+                raise JobNotFound(job_id)
             if job["status"] != "queued":
                 raise NotAllowed(f"Cannot do that to a {job['status']} job")
-            if until := self.youtube.resumes_at:
-                raise NotAllowed(f"YouTube is paused until {until}")
+            until = job["wait_ends"]
+            if job["waiting_on"] == "youtube":
+                raise NotAllowed(f"YouTube is on hold until {until}")
+            if job["waiting_on"] == "extras":
+                raise NotAllowed(f"Subtitles are on hold until {until}")
+            if job["waiting_on"] == "downloads":
+                raise NotAllowed("A subtitle job runs once no download is ready")
             await self._write(
                 conn, job_id, run_after=None, refusals=0, reason=None, priority=Priority.NOW
             )
@@ -423,7 +431,7 @@ class JobRunner:
         job_ids: list[int],
         *,
         actor: Actor,
-        reason: Reason = Reason.ASKED,
+        pause_reason: PauseReason = PauseReason.ASKED,
         conn: aiosqlite.Connection | None = None,
     ) -> int:
         """Pause the listed jobs that are still queued, ready or waiting; skip the rest."""
@@ -435,7 +443,14 @@ class JobRunner:
                 (dumps(job_ids),),
             )
             for row in rows:
-                await self._move(tx, row["id"], "paused", "job.paused", actor=actor, reason=reason)
+                await self._move(
+                    tx,
+                    row["id"],
+                    "paused",
+                    "job.paused",
+                    actor=actor,
+                    pause_reason=pause_reason,
+                )
         return len(rows)
 
     async def resume_many(
@@ -500,9 +515,14 @@ class JobRunner:
                 await events.record(conn, "jobs.cleared", actor=actor, detail=detail)
             return cursor.rowcount
 
-    async def resume_youtube(self, *, actor: Actor) -> None:
-        """End a pause on YouTube work early."""
-        await self.youtube.resume(actor)
+    async def release_youtube(self, *, actor: Actor) -> None:
+        """End the hold on YouTube work early."""
+        await self.youtube.release(actor)
+        self.wake()
+
+    async def release_extras(self, *, actor: Actor) -> None:
+        """End the hold on subtitles and live chat early."""
+        await self.youtube.release_extras(actor)
         self.wake()
 
     async def list_jobs(
@@ -538,8 +558,8 @@ class JobRunner:
         return WAITING_ORDER if states and set(states) == {"waiting"} else LIST_ORDER
 
     async def queue_due_checks(self) -> int:
-        if self.youtube.paused:
-            return 0  # they fall due again once the pause ends
+        if self.youtube.held:
+            return 0  # they fall due again once the hold ends
         due = await self.db.fetch_all(
             "SELECT id, check_interval_hours, next_check_at FROM subscriptions "
             "WHERE enabled = 1 AND (next_check_at IS NULL OR next_check_at <= ?)",
@@ -663,7 +683,7 @@ class JobRunner:
                     conn,
                     f"SELECT j.id, j.attempts FROM job_state j WHERE j.status = 'queued' "
                     f"AND j.state = 'queued' AND j.kind IN ({marks}) "
-                    f"AND (j.kind != 'extras' OR {DOWNLOADS_IDLE}) ORDER BY {QUEUE_ORDER} LIMIT 1",
+                    f"ORDER BY {QUEUE_ORDER} LIMIT 1",
                     kinds,
                 )
                 if ready is None or self._stopping:
@@ -718,9 +738,7 @@ class JobRunner:
         except Blocked as error:
             # It gets its attempt back, since a refusal is rarely the job's fault. It goes behind
             # the others in case it is: one video YouTube won't serve mustn't hold up the queue.
-            # An extras job also waits pace.EXTRAS_RETRY, since YouTube's limit on subtitles
-            # outlasts the pause.
-            retry = job["kind"] == "extras"
+            # An extras job then waits on the hold its refusal started, like the others.
             await self._settle(
                 job,
                 "queued",
@@ -729,11 +747,10 @@ class JobRunner:
                 detail=str(error),
                 error=str(error),
                 refusals=job["refusals"] + 1,
-                run_after=later(seconds=pace.EXTRAS_RETRY) if retry else None,
                 started_at=None,
                 attempts=max(job["attempts"] - 1, 0),
             )
-        except Paused as error:
+        except Held as error:
             await self._return(job, str(error))
         except YouTubeError as error:
             await self._fail_or_retry(job, error, retryable=is_generic(error))
@@ -829,13 +846,15 @@ class JobRunner:
         actor: Actor,
         only: tuple[str, ...] | None = None,
         reason: Reason | None = None,
+        pause_reason: PauseReason | None = None,
         detail: str | None = None,
         **fields: Any,
     ) -> dict[str, Any]:
         """The one way a job's status changes: check the move against MOVES, write it, and record
         it in the same transaction. `only` narrows the move to jobs in those statuses, for the
-        actions that share a destination; `reason` says why the job ends up here (a job leaving a
-        pause gets back the one it had before); anything else in `fields` is written with it."""
+        actions that share a destination; `reason` says why the job ends up here, and `pause_reason`
+        why it is paused. Pausing and resuming leave `reason` alone, so a paused job still knows
+        what it was waiting for. Anything else in `fields` is written with it."""
         job = await load_job(conn, job_id)
         if to not in MOVES[job["status"]] or (only and job["status"] not in only):
             raise NotAllowed(f"Cannot do that to a {job['status']} job")
@@ -845,18 +864,22 @@ class JobRunner:
             )
             if video["media_path"]:
                 raise NotAllowed("This video is already archived")
+        # What the event records as the reason: why it was paused, or why it is where it is now.
+        noted = reason
         if to == "paused":
-            # A pause replaces the reason but not the wait, which has to be explained when the
-            # job comes back.
-            fields["resume_reason"] = job["reason"]
+            fields["pause_reason"] = noted = pause_reason
         elif job["status"] == "paused":
-            fields["resume_reason"] = None
-            if to == "queued" and reason is None:
-                reason = job["resume_reason"]
-        job = await self._write(conn, job_id, status=to, reason=reason, **fields)
+            fields["pause_reason"] = None
+            if to == "queued":
+                noted = job["reason"]  # back to waiting for what it waited for before
+            else:
+                fields["reason"] = reason
+        else:
+            fields["reason"] = reason
+        job = await self._write(conn, job_id, status=to, **fields)
         level = logging.WARNING if event in WARNINGS else logging.INFO
         await events.record(
-            conn, event, actor=actor, job=job, reason=reason, detail=detail, level=level
+            conn, event, actor=actor, job=job, reason=noted, detail=detail, level=level
         )
         return job
 
